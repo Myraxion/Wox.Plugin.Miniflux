@@ -235,11 +235,184 @@ pub fn truncate_html_for_preview(html: &str, max_bytes: usize) -> &str {
     slice
 }
 
+fn parse_delimited(s: &str, open: u8, close: u8) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if bytes.first().copied() != Some(open) {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut escaped = false;
+    for (i, &b) in bytes.iter().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if b == b'\\' {
+            escaped = true;
+            continue;
+        }
+        if b == open {
+            depth += 1;
+        } else if b == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
+/// Parses `![alt](url)` starting at index 0 of `s`.
+/// Returns `(total_consumed_bytes, raw_image_markdown)`.
+fn parse_markdown_image(s: &str) -> Option<(usize, &str)> {
+    if !s.starts_with("![") {
+        return None;
+    }
+    let alt_end = 1 + parse_delimited(&s[1..], b'[', b']')?;
+    let rest = &s[alt_end + 1..];
+    let url_end = parse_delimited(rest, b'(', b')')?;
+    let total = alt_end + 1 + url_end + 1;
+    Some((total, &s[..total]))
+}
+
+/// Parses `[![alt](img_url)](link_url)` starting at index 0 of `s`.
+/// Returns `(total_consumed_bytes, raw_image_markdown)`.
+fn parse_linked_markdown_image(s: &str) -> Option<(usize, &str)> {
+    if !s.starts_with("[![") {
+        return None;
+    }
+    let outer_bracket_end = parse_delimited(s, b'[', b']')?;
+    let inner = &s[1..outer_bracket_end];
+    let (img_len, img_md) = parse_markdown_image(inner)?;
+    if inner[img_len..].trim().is_empty() {
+        let after_bracket = &s[outer_bracket_end + 1..];
+        let link_end = parse_delimited(after_bracket, b'(', b')')?;
+        let total = outer_bracket_end + 1 + link_end + 1;
+        Some((total, img_md))
+    } else {
+        None
+    }
+}
+
+fn push_standalone_image(out: &mut String, img_md: &str) {
+    let trimmed = out.trim_end_matches([' ', '\t']);
+    out.truncate(trimmed.len());
+    if !out.is_empty() {
+        if out.ends_with("\n\n") {
+            // already separated by a blank line
+        } else if out.ends_with('\n') {
+            out.push('\n');
+        } else {
+            out.push_str("\n\n");
+        }
+    }
+    out.push_str(img_md);
+    out.push_str("\n\n");
+}
+
+/// Ensures every Markdown image (including linked images `[![alt](img)](link)`)
+/// sits in its own standalone paragraph so Wox's Markdown renderer promotes it
+/// to a native image block instead of falling back to an inline `🖼` placeholder.
+pub fn normalize_markdown_images(md: &str) -> String {
+    let mut out = String::with_capacity(md.len() + 32);
+    let mut in_fence: Option<u8> = None;
+    let mut after_image = false;
+
+    for raw_line in md.lines() {
+        let trimmed_start = raw_line.trim_start();
+        let fence_char = if trimmed_start.starts_with("```") {
+            Some(b'`')
+        } else if trimmed_start.starts_with("~~~") {
+            Some(b'~')
+        } else {
+            None
+        };
+
+        if let Some(ch) = fence_char {
+            if in_fence == Some(ch) {
+                in_fence = None;
+            } else if in_fence.is_none() {
+                in_fence = Some(ch);
+            }
+            out.push_str(raw_line);
+            out.push('\n');
+            after_image = false;
+            continue;
+        }
+
+        if in_fence.is_some() {
+            out.push_str(raw_line);
+            out.push('\n');
+            continue;
+        }
+
+        if !raw_line.contains("![") {
+            if after_image && raw_line.trim().is_empty() {
+                continue;
+            }
+            out.push_str(raw_line);
+            out.push('\n');
+            after_image = false;
+            continue;
+        }
+
+        let mut i = 0;
+        let mut line_emitted_image = false;
+        while i < raw_line.len() {
+            let rest = &raw_line[i..];
+            if let Some((consumed, img_md)) = parse_linked_markdown_image(rest) {
+                push_standalone_image(&mut out, img_md);
+                i += consumed;
+                line_emitted_image = true;
+                after_image = true;
+                continue;
+            }
+            if let Some((consumed, img_md)) = parse_markdown_image(rest) {
+                push_standalone_image(&mut out, img_md);
+                i += consumed;
+                line_emitted_image = true;
+                after_image = true;
+                continue;
+            }
+            let ch = rest.chars().next().unwrap();
+            if after_image && (ch == ' ' || ch == '\t') {
+                i += ch.len_utf8();
+                continue;
+            }
+            out.push(ch);
+            i += ch.len_utf8();
+            after_image = false;
+        }
+
+        if !line_emitted_image || !after_image {
+            out.push('\n');
+            after_image = false;
+        }
+    }
+
+    // Collapse runs of 3+ newlines into a single blank line.
+    let mut collapsed = String::with_capacity(out.len());
+    let mut newline_run = 0usize;
+    for ch in out.chars() {
+        if ch == '\n' {
+            newline_run += 1;
+            if newline_run <= 2 {
+                collapsed.push(ch);
+            }
+        } else {
+            newline_run = 0;
+            collapsed.push(ch);
+        }
+    }
+    collapsed.trim().to_string()
+}
+
 pub fn html_to_markdown(html: &str) -> String {
     let trimmed_html = truncate_html_for_preview(html, MAX_HTML_INPUT_BYTES);
     let converted = htmd::convert(trimmed_html).unwrap_or_else(|_| trimmed_html.to_string());
-    let cleaned = converted.trim();
-    truncate_utf8(cleaned, MAX_PREVIEW_BYTES)
+    let normalized = normalize_markdown_images(converted.trim());
+    truncate_utf8(&normalized, MAX_PREVIEW_BYTES)
 }
 
 fn build_entry_markdown_with_body(entry: &Entry, body: &str) -> String {
@@ -740,6 +913,30 @@ mod tests {
         assert!(md.contains("Title"));
         assert!(md.contains("**World**"));
         assert!(md.contains("[link](https://example.com)"));
+    }
+
+    #[test]
+    fn normalize_markdown_images_promotes_linked_and_inline_images() {
+        let linked = "[![](https://miniflux.example.com/proxy/abc=/def==)](https://archdaily.com/p)Shanmugam Associates";
+        assert_eq!(
+            normalize_markdown_images(linked),
+            "![](https://miniflux.example.com/proxy/abc=/def==)\n\nShanmugam Associates"
+        );
+
+        let multi = "[![One](https://example.com/1.jpg)](https://example.com/p1) [![Two](https://example.com/2.jpg)](https://example.com/p2)";
+        assert_eq!(
+            normalize_markdown_images(multi),
+            "![One](https://example.com/1.jpg)\n\n![Two](https://example.com/2.jpg)"
+        );
+
+        let inline = "Before ![Pic](https://example.com/a_(1).png) After";
+        assert_eq!(
+            normalize_markdown_images(inline),
+            "Before\n\n![Pic](https://example.com/a_(1).png)\n\nAfter"
+        );
+
+        let fenced = "```md\n[![keep](https://example.com/x.png)](https://example.com)\n```";
+        assert_eq!(normalize_markdown_images(fenced), fenced);
     }
 
     #[test]
