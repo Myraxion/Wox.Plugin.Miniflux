@@ -1,0 +1,225 @@
+{
+  "Id": "b8d8dc79-87ce-48e9-a3e9-dfb804c7d62e",
+  "Name": "Miniflux",
+  "Description": "i18n:plugin_description",
+  "Author": "MiaoJR",
+  "Version": "0.1.0",
+  "MinWoxVersion": "2.5.2",
+  "Runtime": "WASM",
+  "Entry": "plugin.wasm",
+  "Icon": "relative:images/app.svg",
+  "TriggerKeywords": ["mf"],
+  "SupportedOS": ["Windows", "Darwin", "Linux"],
+  "Permissions": {
+    "Network": [],
+    "AllowCustomNetwork": true,
+    "Capabilities": ["open_url", "clipboard_write"]
+  },
+  "Lifecycle": {
+    "Mode": "on_demand"
+  },
+  "SettingDefinitions": [
+    {
+      "Type": "textbox",
+      "Value": {
+        "Key": "server_url",
+        "Label": "i18n:setting_server_url_label",
+        "DefaultValue": "",
+        "Tooltip": "i18n:setting_server_url_tooltip",
+        "MaxLines": 1,
+        "Validators": [
+          {
+            "Type": "not_empty",
+            "Value": {}
+          }
+        ],
+        "Style": {
+          "Width": 420
+        }
+      },
+      "IsPlatformSpecific": false
+    },
+    {
+      "Type": "password",
+      "Value": {
+        "Key": "api_key",
+        "Label": "i18n:setting_api_key_label",
+        "DefaultValue": "",
+        "Tooltip": "i18n:setting_api_key_tooltip",
+        "Validators": [
+          {
+            "Type": "not_empty",
+            "Value": {}
+          }
+        ],
+        "Style": {
+          "Width": 420
+        }
+      },
+      "IsPlatformSpecific": false
+    },
+    {
+      "Type": "textbox",
+      "Value": {
+        "Key": "result_limit",
+        "Label": "i18n:setting_result_limit_label",
+        "DefaultValue": "30",
+        "Tooltip": "i18n:setting_result_limit_tooltip",
+        "MaxLines": 1,
+        "Validators": [
+          {
+            "Type": "is_number",
+            "Value": {
+              "IsInteger": true,
+              "IsFloat": false
+            }
+          }
+        ],
+        "Style": {
+          "Width": 120
+        }
+      },
+      "IsPlatformSpecific": false
+    },
+    {
+      "Type": "checkbox",
+      "Value": {
+        "Key": "auto_mark_read_on_open",
+        "Label": "i18n:setting_auto_mark_read_label",
+        "DefaultValue": "false",
+        "Tooltip": "i18n:setting_auto_mark_read_tooltip",
+        "Style": {}
+      },
+      "IsPlatformSpecific": false
+    },
+    {
+      "Type": "select",
+      "Value": {
+        "Key": "default_view",
+        "Label": "i18n:setting_default_view_label",
+        "DefaultValue": "split",
+        "Tooltip": "i18n:setting_default_view_tooltip",
+        "IsMulti": false,
+        "Options": [
+          { "Label": "i18n:view_split", "Value": "split" },
+          { "Label": "i18n:view_list", "Value": "list" }
+        ],
+        "Validators": [],
+        "Style": {}
+      },
+      "IsPlatformSpecific": false
+    }
+  ],
+  "QueryRequirements": {
+    "AnyQuery": [
+      {
+        "SettingKey": "server_url",
+        "Message": "i18n:req_server_url"
+      },
+      {
+        "SettingKey": "api_key",
+        "Message": "i18n:req_api_key"
+      }
+    ]
+  },
+  "I18n": {
+    "en_US": {
+      "plugin_description": "Browse, search, preview, and manage entries on your self-hosted Miniflux instance.",
+      "setting_server_url_label": "Server URL",
+      "setting_server_url_tooltip": "Base URL of your Miniflux server, e.g. https://rss.example.com",
+      "setting_api_key_label": "API Key",
+      "setting_api_key_tooltip": "Create an API key in Miniflux under Settings > API Keys.",
+      "setting_result_limit_label": "Result Limit",
+      "setting_result_limit_tooltip": "Maximum number of entries to fetch per query (1-100).",
+      "setting_auto_mark_read_label": "Auto-mark as read on open",
+      "setting_auto_mark_read_tooltip": "Automatically mark unread entries as read when opening the original article.",
+      "setting_default_view_label": "Default View",
+      "setting_default_view_tooltip": "Choose whether to show the Markdown preview pane by default.",
+      "view_split": "Split Preview",
+      "view_list": "Title Only",
+      "action_preview_article": "Preview Article",
+      "req_server_url": "Enter your Miniflux server URL",
+      "req_api_key": "Enter your Miniflux API key",
+      "ref_status": "Status",
+      "ref_status_unread": "Unread",
+      "ref_status_starred": "Starred",
+      "ref_status_all": "All",
+      "ref_status_read": "Read",
+      "ref_sort": "Sort",
+      "ref_sort_published_desc": "Newest",
+      "ref_sort_published_asc": "Oldest",
+      "ref_sort_changed_desc": "Recently Updated",
+      "tail_unread": "Unread",
+      "tail_read": "Read",
+      "tail_starred": "Starred",
+      "action_open_original": "Open Original",
+      "action_open_miniflux": "Open in Miniflux",
+      "action_mark_read": "Mark as Read",
+      "action_mark_unread": "Mark as Unread",
+      "action_star": "Star",
+      "action_unstar": "Unstar",
+      "action_copy_link": "Copy Link",
+      "msg_marked_read": "Marked as read",
+      "msg_marked_unread": "Marked as unread",
+      "msg_starred": "Entry starred",
+      "msg_unstarred": "Entry unstarred",
+      "msg_copied_link": "Link copied",
+      "empty_title": "No entries found",
+      "empty_subtitle": "Try another search term or switch status filter.",
+      "error_title": "Failed to fetch Miniflux entries",
+      "permission_reason": "Connect to your self-hosted Miniflux server",
+      "auth_host_title": "Authorize Miniflux Server",
+      "auth_host_subtitle": "Press Enter to allow network access to {host}",
+      "action_authorize_host": "Authorize Host"
+    },
+    "zh_CN": {
+      "plugin_description": "浏览、搜索、预览并管理自部署 Miniflux 中的文章。",
+      "setting_server_url_label": "服务器地址",
+      "setting_server_url_tooltip": "Miniflux 实例地址，例如 https://rss.example.com",
+      "setting_api_key_label": "API 密钥",
+      "setting_api_key_tooltip": "在 Miniflux 的「设置 → API 密钥」中创建。",
+      "setting_result_limit_label": "返回条数",
+      "setting_result_limit_tooltip": "单次查询最多拉取的文章数量（1-100）。",
+      "setting_auto_mark_read_label": "打开原文时自动标为已读",
+      "setting_auto_mark_read_tooltip": "使用回车打开未读文章的原文链接时，同时将其标记为已读。",
+      "setting_default_view_label": "默认视图",
+      "setting_default_view_tooltip": "选择进入列表时默认分栏预览还是仅显示标题。",
+      "view_split": "分栏预览",
+      "view_list": "仅标题",
+      "action_preview_article": "预览正文",
+      "req_server_url": "请填写 Miniflux 服务器地址",
+      "req_api_key": "请填写 Miniflux API 密钥",
+      "ref_status": "状态",
+      "ref_status_unread": "未读",
+      "ref_status_starred": "收藏",
+      "ref_status_all": "全部",
+      "ref_status_read": "已读",
+      "ref_sort": "排序",
+      "ref_sort_published_desc": "最新发布",
+      "ref_sort_published_asc": "最早发布",
+      "ref_sort_changed_desc": "最近更新",
+      "tail_unread": "未读",
+      "tail_read": "已读",
+      "tail_starred": "收藏",
+      "action_open_original": "打开原文",
+      "action_open_miniflux": "在 Miniflux 打开",
+      "action_mark_read": "标为已读",
+      "action_mark_unread": "标为未读",
+      "action_star": "收藏",
+      "action_unstar": "取消收藏",
+      "action_copy_link": "复制链接",
+      "msg_marked_read": "已标为已读",
+      "msg_marked_unread": "已标为未读",
+      "msg_starred": "已收藏",
+      "msg_unstarred": "已取消收藏",
+      "msg_copied_link": "链接已复制",
+      "empty_title": "未找到文章",
+      "empty_subtitle": "请尝试其他搜索关键词或切换状态筛选。",
+      "error_title": "获取 Miniflux 文章失败",
+      "permission_reason": "连接至你的自部署 Miniflux 服务",
+      "auth_host_title": "授权访问 Miniflux 服务器",
+      "auth_host_subtitle": "按回车允许插件访问 {host}",
+      "action_authorize_host": "授权域名"
+    }
+  }
+}
