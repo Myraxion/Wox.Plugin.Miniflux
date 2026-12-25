@@ -18,6 +18,14 @@
   "Lifecycle": {
     "Mode": "on_demand"
   },
+  "Features": [
+    {
+      "Name": "debounce",
+      "Params": {
+        "IntervalMs": 250
+      }
+    }
+  ],
   "SettingDefinitions": [
     {
       "Type": "textbox",

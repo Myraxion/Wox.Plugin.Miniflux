@@ -32,6 +32,7 @@ pub struct Entry {
     pub feed: Feed,
 }
 
+#[cfg(test)]
 impl Entry {
     pub fn is_unread(&self) -> bool {
         self.status.eq_ignore_ascii_case("unread")
@@ -58,7 +59,7 @@ pub struct Category {
     pub title: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StatusFilter {
     Unread,
     Starred,
@@ -77,7 +78,7 @@ impl StatusFilter {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SortMode {
     PublishedDesc,
     PublishedAsc,

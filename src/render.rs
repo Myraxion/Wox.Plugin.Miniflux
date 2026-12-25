@@ -1,3 +1,4 @@
+use crate::cache::{self, SharedCache};
 use crate::client::{self, PluginConfig};
 use crate::icons;
 use crate::models::{Entry, SortMode, StatusFilter};
@@ -8,7 +9,64 @@ use wox_plugin::{
     ResultPayloadType, ShowToastMsgOption, UpdatableResult, WoxApi, WoxImage, WoxPreview,
 };
 
+const MAX_HTML_INPUT_BYTES: usize = 64 * 1024;
 const MAX_PREVIEW_BYTES: usize = 16 * 1024;
+
+#[derive(Debug, Clone)]
+pub struct QueryLabels {
+    pub tail_unread: String,
+    pub tail_read: String,
+    pub action_open_original: String,
+    pub action_preview_article: String,
+    pub action_open_miniflux: String,
+    pub action_mark_read: String,
+    pub action_mark_unread: String,
+    pub action_star: String,
+    pub action_unstar: String,
+    pub action_copy_link: String,
+}
+
+impl QueryLabels {
+    pub fn load(ctx: &Context, api: &WoxApi) -> Self {
+        Self {
+            tail_unread: tr(ctx, api, "tail_unread", "Unread"),
+            tail_read: tr(ctx, api, "tail_read", "Read"),
+            action_open_original: tr(ctx, api, "action_open_original", "Open Original"),
+            action_preview_article: tr(ctx, api, "action_preview_article", "Preview Article"),
+            action_open_miniflux: tr(ctx, api, "action_open_miniflux", "Open in Miniflux"),
+            action_mark_read: tr(ctx, api, "action_mark_read", "Mark as Read"),
+            action_mark_unread: tr(ctx, api, "action_mark_unread", "Mark as Unread"),
+            action_star: tr(ctx, api, "action_star", "Star"),
+            action_unstar: tr(ctx, api, "action_unstar", "Unstar"),
+            action_copy_link: tr(ctx, api, "action_copy_link", "Copy Link"),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct EntryMeta {
+    id: i64,
+    status: String,
+    url: String,
+    feed_id: i64,
+    starred: bool,
+}
+
+impl EntryMeta {
+    fn from_entry(entry: &Entry) -> Self {
+        Self {
+            id: entry.id,
+            status: entry.status.clone(),
+            url: entry.url.clone(),
+            feed_id: entry.feed.id,
+            starred: entry.starred,
+        }
+    }
+
+    fn is_unread(&self) -> bool {
+        self.status.eq_ignore_ascii_case("unread")
+    }
+}
 
 pub fn tr(ctx: &Context, api: &WoxApi, key: &str, fallback: &str) -> String {
     let val = api.get_translation(ctx, key);
@@ -54,13 +112,32 @@ pub fn truncate_utf8(input: &str, max_bytes: usize) -> String {
     format!("{}\n\n…", input[..end].trim_end())
 }
 
+pub fn truncate_html_for_preview(html: &str, max_bytes: usize) -> &str {
+    if html.len() <= max_bytes {
+        return html;
+    }
+    let mut end = max_bytes;
+    while !html.is_char_boundary(end) {
+        end -= 1;
+    }
+    let slice = &html[..end];
+    if let Some(last_open) = slice.rfind('<') {
+        let last_close = slice.rfind('>');
+        if last_close.is_none_or(|c| last_open > c) {
+            return &slice[..last_open];
+        }
+    }
+    slice
+}
+
 pub fn html_to_markdown(html: &str) -> String {
-    let converted = htmd::convert(html).unwrap_or_else(|_| html.to_string());
+    let trimmed_html = truncate_html_for_preview(html, MAX_HTML_INPUT_BYTES);
+    let converted = htmd::convert(trimmed_html).unwrap_or_else(|_| trimmed_html.to_string());
     let cleaned = converted.trim();
     truncate_utf8(cleaned, MAX_PREVIEW_BYTES)
 }
 
-pub fn build_entry_markdown(entry: &Entry) -> String {
+fn build_entry_markdown_with_body(entry: &Entry, body: &str) -> String {
     let mut meta_parts = Vec::new();
     if !entry.feed.title.is_empty() {
         meta_parts.push(entry.feed.title.clone());
@@ -80,12 +157,27 @@ pub fn build_entry_markdown(entry: &Entry) -> String {
     if !meta_parts.is_empty() {
         md.push_str(&format!("\n*{}*\n", meta_parts.join(" · ")));
     }
-    let body = html_to_markdown(&entry.content);
     if !body.is_empty() {
         md.push_str("\n---\n\n");
-        md.push_str(&body);
+        md.push_str(body);
     }
     md
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn build_entry_markdown(entry: &Entry) -> String {
+    let body = html_to_markdown(&entry.content);
+    build_entry_markdown_with_body(entry, &body)
+}
+
+pub fn build_entry_markdown_cached(entry: &Entry, cache: &SharedCache) -> String {
+    let body = cache
+        .lock()
+        .unwrap()
+        .get_or_insert_markdown(entry.id, entry.content.len(), || {
+            html_to_markdown(&entry.content)
+        });
+    build_entry_markdown_with_body(entry, &body)
 }
 
 pub fn build_entry_subtitle(entry: &Entry) -> String {
@@ -104,25 +196,25 @@ pub fn build_entry_subtitle(entry: &Entry) -> String {
 }
 
 pub fn build_entry_tails(
-    ctx: &Context,
-    api: &WoxApi,
-    entry: &Entry,
+    labels: &QueryLabels,
+    starred: bool,
+    is_unread: bool,
     filter: StatusFilter,
 ) -> Vec<QueryResultTail> {
-    if entry.starred {
+    if starred {
         let mut tail = QueryResultTail::text("★");
         tail.text_category = "warning".to_string();
         return vec![tail];
     }
 
-    if filter != StatusFilter::Unread && entry.is_unread() {
-        let mut tail = QueryResultTail::text(tr(ctx, api, "tail_unread", "Unread"));
+    if filter != StatusFilter::Unread && is_unread {
+        let mut tail = QueryResultTail::text(labels.tail_unread.clone());
         tail.text_category = "success".to_string();
         return vec![tail];
     }
 
-    if filter == StatusFilter::Unread && !entry.is_unread() {
-        return vec![QueryResultTail::text(tr(ctx, api, "tail_read", "Read"))];
+    if filter == StatusFilter::Unread && !is_unread {
+        return vec![QueryResultTail::text(labels.tail_read.clone())];
     }
 
     Vec::new()
@@ -132,24 +224,33 @@ fn build_entry_actions(
     ctx: &Context,
     api: &WoxApi,
     config: &PluginConfig,
-    entry: &Entry,
+    meta: &EntryMeta,
+    labels: &QueryLabels,
     result_id: &str,
     filter: StatusFilter,
     show_preview: bool,
     platform: &str,
+    cache: &SharedCache,
 ) -> Vec<QueryResultAction> {
     let mut actions = Vec::with_capacity(6);
 
     // 1. Open Original (Default)
-    let open_url = entry.url.clone();
+    let open_url = meta.url.clone();
     let open_cfg = config.clone();
-    let open_entry_id = entry.id;
-    let open_was_unread = entry.is_unread();
+    let open_entry_id = meta.id;
+    let open_was_unread = meta.is_unread();
+    let open_cache = cache.clone();
     let open_action = api
-        .action(ctx, tr(ctx, api, "action_open_original", "Open Original"), move |ctx, api, _| {
+        .action(ctx, labels.action_open_original.clone(), move |ctx, api, _| {
             api.open_url(ctx, OpenUrlOption::new(&open_url));
             if open_cfg.auto_mark_read_on_open && open_was_unread {
-                let _ = client::set_entry_status(ctx, api, &open_cfg, open_entry_id, "read");
+                if client::set_entry_status(ctx, api, &open_cfg, open_entry_id, "read").is_ok() {
+                    open_cache
+                        .lock()
+                        .unwrap()
+                        .apply_status_change(open_entry_id, "read");
+                    cache::sync_unread_disk_cache(ctx, api, &open_cache, &open_cfg.base_url);
+                }
             }
         })
         .with_icon(WoxImage::svg(icons::ACTION_OPEN_SVG))
@@ -159,30 +260,49 @@ fn build_entry_actions(
     // Optional: Preview Article on demand when in title-only mode
     if !show_preview {
         let preview_cfg = config.clone();
-        let preview_entry = entry.clone();
+        let preview_meta = meta.clone();
+        let preview_labels = labels.clone();
         let preview_result_id = result_id.to_string();
         let preview_platform = platform.to_string();
+        let preview_cache = cache.clone();
         let preview_action = api
-            .action(
-                ctx,
-                tr(ctx, api, "action_preview_article", "Preview Article"),
-                move |ctx, api, _| {
-                    let preview = WoxPreview::markdown(build_entry_markdown(&preview_entry));
+            .action(ctx, labels.action_preview_article.clone(), move |ctx, api, _| {
+                let cached = preview_cache
+                    .lock()
+                    .unwrap()
+                    .find_entry(&preview_cfg.base_url, preview_meta.id);
+                let entry = match cached {
+                    Some(found) => Some(found),
+                    None => match client::get_entry(ctx, api, &preview_cfg, preview_meta.id) {
+                        Ok(found) => found,
+                        Err(err) => {
+                            api.show_toast_msg(ctx, ShowToastMsgOption::new(err));
+                            return;
+                        }
+                    },
+                };
+                if let Some(entry) = entry {
+                    let preview = WoxPreview::markdown(build_entry_markdown_cached(
+                        &entry,
+                        &preview_cache,
+                    ));
                     let update = UpdatableResult::new(&preview_result_id)
                         .with_preview(preview)
                         .with_actions(build_entry_actions(
                             ctx,
                             api,
                             &preview_cfg,
-                            &preview_entry,
+                            &preview_meta,
+                            &preview_labels,
                             &preview_result_id,
                             filter,
                             true,
                             &preview_platform,
+                            &preview_cache,
                         ));
                     api.update_result(ctx, update);
-                },
-            )
+                }
+            })
             .with_icon(WoxImage::svg(icons::ACTION_PREVIEW_SVG))
             .with_prevent_hide(true)
             .with_hotkey(primary_hotkey(platform, "l"));
@@ -190,51 +310,65 @@ fn build_entry_actions(
     }
 
     // 2. Open in Miniflux
-    let miniflux_url = config.miniflux_entry_url(entry.feed.id, entry.id);
+    let miniflux_url = config.miniflux_entry_url(meta.feed_id, meta.id);
     let open_miniflux_action = api
-        .action(ctx, tr(ctx, api, "action_open_miniflux", "Open in Miniflux"), move |ctx, api, _| {
+        .action(ctx, labels.action_open_miniflux.clone(), move |ctx, api, _| {
             api.open_url(ctx, OpenUrlOption::new(&miniflux_url));
         })
         .with_icon(WoxImage::svg(icons::ACTION_POPUP_SVG));
     actions.push(open_miniflux_action);
 
     // 3. Mark as Read / Unread (in-place update)
-    let status_label = if entry.is_unread() {
-        tr(ctx, api, "action_mark_read", "Mark as Read")
+    let status_label = if meta.is_unread() {
+        labels.action_mark_read.clone()
     } else {
-        tr(ctx, api, "action_mark_unread", "Mark as Unread")
+        labels.action_mark_unread.clone()
     };
-    let status_icon = if entry.is_unread() {
+    let status_icon = if meta.is_unread() {
         icons::ACTION_MARK_READ_SVG
     } else {
         icons::ACTION_MARK_UNREAD_SVG
     };
     let status_cfg = config.clone();
-    let status_entry = entry.clone();
+    let status_meta = meta.clone();
+    let status_labels = labels.clone();
     let status_result_id = result_id.to_string();
     let status_platform = platform.to_string();
+    let status_cache = cache.clone();
     let toggle_status_action = api
         .action(ctx, status_label, move |ctx, api, _| {
-            let next_status = if status_entry.is_unread() {
+            let next_status = if status_meta.is_unread() {
                 "read"
             } else {
                 "unread"
             };
-            match client::set_entry_status(ctx, api, &status_cfg, status_entry.id, next_status) {
+            match client::set_entry_status(ctx, api, &status_cfg, status_meta.id, next_status) {
                 Ok(()) => {
-                    let mut updated = status_entry.clone();
+                    status_cache
+                        .lock()
+                        .unwrap()
+                        .apply_status_change(status_meta.id, next_status);
+                    cache::sync_unread_disk_cache(ctx, api, &status_cache, &status_cfg.base_url);
+                    let mut updated = status_meta.clone();
                     updated.status = next_status.to_string();
                     let update = UpdatableResult::new(&status_result_id)
-                        .with_tails(build_entry_tails(ctx, api, &updated, filter))
+                        .with_tails(build_entry_tails(
+                            &status_labels,
+                            updated.starred,
+                            updated.is_unread(),
+                            filter,
+                        ))
                         .with_actions(build_entry_actions(
                             ctx,
                             api,
                             &status_cfg,
                             &updated,
+                            &status_labels,
                             &status_result_id,
                             filter,
                             show_preview,
                             &status_platform,
+                            &status_cache,
                         ));
                     api.update_result(ctx, update);
                     let msg = if next_status == "read" {
@@ -254,37 +388,51 @@ fn build_entry_actions(
     actions.push(toggle_status_action);
 
     // 4. Star / Unstar (in-place update)
-    let star_label = if entry.starred {
-        tr(ctx, api, "action_unstar", "Unstar")
+    let star_label = if meta.starred {
+        labels.action_unstar.clone()
     } else {
-        tr(ctx, api, "action_star", "Star")
+        labels.action_star.clone()
     };
-    let star_icon = if entry.starred {
+    let star_icon = if meta.starred {
         icons::ACTION_UNSTAR_SVG
     } else {
         icons::ACTION_STAR_SVG
     };
     let star_cfg = config.clone();
-    let star_entry = entry.clone();
+    let star_meta = meta.clone();
+    let star_labels = labels.clone();
     let star_result_id = result_id.to_string();
     let star_platform = platform.to_string();
+    let star_cache = cache.clone();
     let toggle_star_action = api
         .action(ctx, star_label, move |ctx, api, _| {
-            match client::toggle_bookmark(ctx, api, &star_cfg, star_entry.id) {
+            match client::toggle_bookmark(ctx, api, &star_cfg, star_meta.id) {
                 Ok(()) => {
-                    let mut updated = star_entry.clone();
+                    let mut updated = star_meta.clone();
                     updated.starred = !updated.starred;
+                    star_cache
+                        .lock()
+                        .unwrap()
+                        .apply_star_toggle(star_meta.id, updated.starred);
+                    cache::sync_unread_disk_cache(ctx, api, &star_cache, &star_cfg.base_url);
                     let update = UpdatableResult::new(&star_result_id)
-                        .with_tails(build_entry_tails(ctx, api, &updated, filter))
+                        .with_tails(build_entry_tails(
+                            &star_labels,
+                            updated.starred,
+                            updated.is_unread(),
+                            filter,
+                        ))
                         .with_actions(build_entry_actions(
                             ctx,
                             api,
                             &star_cfg,
                             &updated,
+                            &star_labels,
                             &star_result_id,
                             filter,
                             show_preview,
                             &star_platform,
+                            &star_cache,
                         ));
                     api.update_result(ctx, update);
                     let msg = if updated.starred {
@@ -304,9 +452,9 @@ fn build_entry_actions(
     actions.push(toggle_star_action);
 
     // 5. Copy Link
-    let copy_url = entry.url.clone();
+    let copy_url = meta.url.clone();
     let copy_action = api
-        .action(ctx, tr(ctx, api, "action_copy_link", "Copy Link"), move |ctx, api, _| {
+        .action(ctx, labels.action_copy_link.clone(), move |ctx, api, _| {
             api.copy(ctx, CopyParams::text(&copy_url));
             api.show_toast_msg(
                 ctx,
@@ -319,14 +467,24 @@ fn build_entry_actions(
     actions
 }
 
-pub fn build_authorize_host_result(ctx: &Context, api: &WoxApi, host: &str) -> QueryResult {
+pub fn build_authorize_host_result(
+    ctx: &Context,
+    api: &WoxApi,
+    host: &str,
+    cache: &SharedCache,
+) -> QueryResult {
     let host_owned = host.to_string();
+    let auth_cache = cache.clone();
     let action = api
         .action(
             ctx,
             tr(ctx, api, "action_authorize_host", "Authorize Host"),
             move |ctx, api, _| match client::request_network_permission(ctx, api, &host_owned) {
                 Ok(()) => {
+                    auth_cache
+                        .lock()
+                        .unwrap()
+                        .set_authorized_host(Some(host_owned.clone()));
                     api.refresh_query(ctx, RefreshQueryParam::default());
                 }
                 Err(err) => {
@@ -357,19 +515,27 @@ pub fn build_entry_result(
     api: &WoxApi,
     config: &PluginConfig,
     entry: &Entry,
+    labels: &QueryLabels,
     filter: StatusFilter,
     show_preview: bool,
     platform: &str,
+    cache: &SharedCache,
 ) -> QueryResult {
     let result_id = format!("mf-entry-{}", entry.id);
     let identity_key = format!("entry:{}", entry.id);
     let restore_data = [("id".to_string(), entry.id.to_string())].into_iter().collect();
+    let meta = EntryMeta::from_entry(entry);
 
     let mut result = QueryResult::new(&entry.title)
         .with_id(&result_id)
         .with_subtitle(build_entry_subtitle(entry))
         .with_icon(WoxImage::relative_path("images/app.svg"))
-        .with_tails(build_entry_tails(ctx, api, entry, filter))
+        .with_tails(build_entry_tails(
+            labels,
+            meta.starred,
+            meta.is_unread(),
+            filter,
+        ))
         .with_identity_key(identity_key)
         .with_restore(QueryResultRestore::new().with_data(restore_data))
         .with_payloads(vec![QueryResultPayload {
@@ -382,15 +548,19 @@ pub fn build_entry_result(
             ctx,
             api,
             config,
-            entry,
+            &meta,
+            labels,
             &result_id,
             filter,
             show_preview,
             platform,
+            cache,
         ));
 
     if show_preview {
-        result = result.with_preview(WoxPreview::markdown(build_entry_markdown(entry)));
+        result = result.with_preview(WoxPreview::markdown(build_entry_markdown_cached(
+            entry, cache,
+        )));
     }
 
     result
@@ -475,6 +645,30 @@ mod tests {
         assert!(md.contains("Title"));
         assert!(md.contains("**World**"));
         assert!(md.contains("[link](https://example.com)"));
+    }
+
+    #[test]
+    fn truncate_html_for_preview_handles_limits_utf8_and_open_tags() {
+        let short = "<p>hello</p>";
+        assert_eq!(truncate_html_for_preview(short, 100), short);
+
+        let multibyte = "<p>你好世界</p>";
+        let cut = truncate_html_for_preview(multibyte, 7);
+        assert!(std::str::from_utf8(cut.as_bytes()).is_ok());
+        assert_eq!(cut, "<p>你");
+
+        let with_open_tag = "<p>hello</p><a href=\"https://example.com/very/long\">link</a>";
+        assert_eq!(truncate_html_for_preview(with_open_tag, 25), "<p>hello</p>");
+    }
+
+    #[test]
+    fn html_to_markdown_handles_large_html_payload() {
+        let chunk = "<p>Hello <strong>world</strong> paragraph content.</p>";
+        let large = chunk.repeat(2000);
+        assert!(large.len() > MAX_HTML_INPUT_BYTES);
+        let md = html_to_markdown(&large);
+        assert!(md.contains("**world**"));
+        assert!(md.len() <= MAX_PREVIEW_BYTES + "\n\n…".len());
     }
 
     #[test]

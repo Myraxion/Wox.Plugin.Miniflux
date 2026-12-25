@@ -1,3 +1,4 @@
+use crate::cache::{self, CachedEntryList, QueryCacheKey, SharedCache};
 use crate::client::{self, PluginConfig};
 use crate::models::{Entry, EntryFilter, SortMode, StatusFilter};
 use crate::render;
@@ -15,12 +16,6 @@ const MIN_WIDGET_LIMIT: u32 = 1;
 const MAX_WIDGET_LIMIT: u32 = 30;
 const ROWS_PER_COL: i32 = 3;
 const ACTION_OPEN_QUERY: &str = "open-query";
-
-#[derive(Debug, Clone)]
-pub struct WidgetCache {
-    pub fetched_limit: u32,
-    pub entries: Vec<Entry>,
-}
 
 #[derive(Debug, PartialEq, Eq)]
 enum ParsedWidgetAction {
@@ -183,7 +178,7 @@ pub fn build_unread_snapshot(
 }
 
 pub fn get_widget_snapshots(
-    cache: &mut Option<WidgetCache>,
+    cache: &SharedCache,
     ctx: &Context,
     api: &WoxApi,
     option: GetWidgetSnapshotsOption,
@@ -192,7 +187,7 @@ pub fn get_widget_snapshots(
         return Ok(GetWidgetSnapshotsResult::default());
     }
 
-    let config = match PluginConfig::load(ctx, api) {
+    let config = match cache::load_config_cached(ctx, api, cache) {
         Ok(cfg) => cfg,
         Err(err) => {
             let snapshots = option
@@ -204,7 +199,7 @@ pub fn get_widget_snapshots(
         }
     };
 
-    if !client::has_network_permission(ctx, api, &config.host) {
+    if !cache::has_network_permission_cached(ctx, api, cache, &config.host) {
         let msg = render::tr(
             ctx,
             api,
@@ -227,13 +222,19 @@ pub fn get_widget_snapshots(
         .max()
         .unwrap_or(0);
 
-    if max_limit > 0 {
-        let can_reuse = option.refresh_reason() == Some(WidgetReason::Resize)
-            && cache
-                .as_ref()
-                .is_some_and(|cached| cached.fetched_limit >= max_limit);
+    let cached_entries = if max_limit > 0 {
+        let reused = if option.refresh_reason() == Some(WidgetReason::Resize) {
+            cache
+                .lock()
+                .unwrap()
+                .get_unread_for_resize(&config.base_url, max_limit)
+        } else {
+            None
+        };
 
-        if !can_reuse {
+        if let Some(entries) = reused {
+            entries
+        } else {
             let filter = EntryFilter {
                 status: StatusFilter::Unread,
                 sort: SortMode::PublishedDesc,
@@ -242,12 +243,26 @@ pub fn get_widget_snapshots(
             };
             match client::list_entries(ctx, api, &config, &filter) {
                 Ok(resp) => {
-                    *cache = Some(WidgetCache {
+                    let now = cache::now_secs();
+                    let key = QueryCacheKey::default_unread(&config.base_url);
+                    cache.lock().unwrap().put_query(
+                        key,
+                        max_limit,
+                        now,
+                        resp.entries.clone(),
+                    );
+                    let list = CachedEntryList {
                         fetched_limit: max_limit,
-                        entries: resp.entries,
-                    });
+                        fetched_at_secs: now,
+                        entries: resp.entries.clone(),
+                    };
+                    cache::save_unread_to_disk(ctx, api, &config.base_url, &list);
+                    resp.entries
                 }
                 Err(err) => {
+                    if err.starts_with("Network permission denied") {
+                        cache.lock().unwrap().set_authorized_host(None);
+                    }
                     let snapshots = option
                         .instances
                         .iter()
@@ -266,13 +281,9 @@ pub fn get_widget_snapshots(
                 }
             }
         }
-    }
-
-    let empty_entries: &[Entry] = &[];
-    let cached_entries = cache
-        .as_ref()
-        .map(|c| c.entries.as_slice())
-        .unwrap_or(empty_entries);
+    } else {
+        Vec::new()
+    };
 
     let snapshots = option
         .instances
@@ -294,22 +305,24 @@ pub fn get_widget_snapshots(
 }
 
 fn find_entry_for_action(
-    cache: &Option<WidgetCache>,
+    cache: &SharedCache,
     ctx: &Context,
     api: &WoxApi,
     config: &PluginConfig,
     entry_id: i64,
 ) -> PluginResult<Option<Entry>> {
-    if let Some(cached) = cache.as_ref() {
-        if let Some(found) = cached.entries.iter().find(|e| e.id == entry_id) {
-            return Ok(Some(found.clone()));
-        }
+    let cached = cache
+        .lock()
+        .unwrap()
+        .find_entry(&config.base_url, entry_id);
+    if let Some(found) = cached {
+        return Ok(Some(found));
     }
     client::get_entry(ctx, api, config, entry_id)
 }
 
 pub fn run_widget_action(
-    cache: &mut Option<WidgetCache>,
+    cache: &SharedCache,
     ctx: &Context,
     api: &WoxApi,
     option: RunWidgetActionOption,
@@ -323,20 +336,22 @@ pub fn run_widget_action(
             Ok(RunWidgetActionResult { success: true })
         }
         ParsedWidgetAction::OpenOriginal(id) => {
-            let config = PluginConfig::load(ctx, api)?;
+            let config = cache::load_config_cached(ctx, api, cache)?;
             if let Some(entry) = find_entry_for_action(cache, ctx, api, &config, id)? {
                 if !entry.url.is_empty() {
                     api.open_url(ctx, OpenUrlOption::new(&entry.url));
                 }
-                if config.auto_mark_read_on_open {
-                    let _ = client::set_entry_status(ctx, api, &config, id, "read");
-                    *cache = None;
+                if config.auto_mark_read_on_open
+                    && client::set_entry_status(ctx, api, &config, id, "read").is_ok()
+                {
+                    cache.lock().unwrap().apply_status_change(id, "read");
+                    cache::sync_unread_disk_cache(ctx, api, cache, &config.base_url);
                 }
             }
             Ok(RunWidgetActionResult { success: true })
         }
         ParsedWidgetAction::OpenMiniflux(id) => {
-            let config = PluginConfig::load(ctx, api)?;
+            let config = cache::load_config_cached(ctx, api, cache)?;
             if let Some(entry) = find_entry_for_action(cache, ctx, api, &config, id)? {
                 let url = config.miniflux_entry_url(entry.feed.id, entry.id);
                 api.open_url(ctx, OpenUrlOption::new(url));
@@ -344,9 +359,10 @@ pub fn run_widget_action(
             Ok(RunWidgetActionResult { success: true })
         }
         ParsedWidgetAction::MarkRead(id) => {
-            let config = PluginConfig::load(ctx, api)?;
+            let config = cache::load_config_cached(ctx, api, cache)?;
             client::set_entry_status(ctx, api, &config, id, "read")?;
-            *cache = None;
+            cache.lock().unwrap().apply_status_change(id, "read");
+            cache::sync_unread_disk_cache(ctx, api, cache, &config.base_url);
             api.show_toast_msg(
                 ctx,
                 ShowToastMsgOption::new(render::tr(ctx, api, "msg_marked_read", "Marked as read")),

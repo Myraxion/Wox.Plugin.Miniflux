@@ -1,0 +1,455 @@
+use crate::client::{self, PluginConfig};
+use crate::models::{Entry, SortMode, StatusFilter};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+use wox_plugin::{Context, DeleteCacheOption, ReadCacheOption, WoxApi, WriteCacheOption};
+
+pub const QUERY_CACHE_TTL_SECS: u64 = 60;
+const MAX_QUERY_CACHE_KEYS: usize = 32;
+const MAX_MARKDOWN_CACHE_ENTRIES: usize = 256;
+const DISK_UNREAD_CACHE_KEY: &str = "unread_entries_v1";
+
+pub type SharedCache = Arc<Mutex<PluginCache>>;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct QueryCacheKey {
+    pub base_url: String,
+    pub status: StatusFilter,
+    pub sort: SortMode,
+    pub search: String,
+}
+
+impl QueryCacheKey {
+    pub fn default_unread(base_url: &str) -> Self {
+        Self {
+            base_url: base_url.to_string(),
+            status: StatusFilter::Unread,
+            sort: SortMode::PublishedDesc,
+            search: String::new(),
+        }
+    }
+
+    pub fn is_default_unread(&self) -> bool {
+        self.status == StatusFilter::Unread
+            && self.sort == SortMode::PublishedDesc
+            && self.search.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CachedEntryList {
+    pub fetched_limit: u32,
+    pub fetched_at_secs: u64,
+    pub entries: Vec<Entry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DiskUnreadCache {
+    base_url: String,
+    list: CachedEntryList,
+}
+
+#[derive(Default)]
+pub struct PluginCache {
+    queries: HashMap<QueryCacheKey, CachedEntryList>,
+    markdown: HashMap<i64, (usize, String)>,
+    config: Option<PluginConfig>,
+    authorized_host: Option<String>,
+}
+
+pub fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+impl PluginCache {
+    pub fn get_fresh_query(
+        &self,
+        key: &QueryCacheKey,
+        required_limit: u32,
+        now_secs: u64,
+        ttl_secs: u64,
+    ) -> Option<Vec<Entry>> {
+        let cached = self.queries.get(key)?;
+        if cached.fetched_limit < required_limit {
+            return None;
+        }
+        if now_secs.saturating_sub(cached.fetched_at_secs) > ttl_secs {
+            return None;
+        }
+        let end = cached.entries.len().min(required_limit as usize);
+        Some(cached.entries[..end].to_vec())
+    }
+
+    pub fn get_unread_for_resize(&self, base_url: &str, required_limit: u32) -> Option<Vec<Entry>> {
+        let key = QueryCacheKey::default_unread(base_url);
+        let cached = self.queries.get(&key)?;
+        if cached.fetched_limit < required_limit {
+            return None;
+        }
+        Some(cached.entries.clone())
+    }
+
+    pub fn put_query(
+        &mut self,
+        key: QueryCacheKey,
+        fetched_limit: u32,
+        fetched_at_secs: u64,
+        entries: Vec<Entry>,
+    ) {
+        if self.queries.len() >= MAX_QUERY_CACHE_KEYS && !self.queries.contains_key(&key) {
+            self.queries.clear();
+        }
+        self.queries.insert(
+            key,
+            CachedEntryList {
+                fetched_limit,
+                fetched_at_secs,
+                entries,
+            },
+        );
+    }
+
+    pub fn find_entry(&self, base_url: &str, entry_id: i64) -> Option<Entry> {
+        for (key, cached) in &self.queries {
+            if key.base_url == base_url {
+                if let Some(found) = cached.entries.iter().find(|e| e.id == entry_id) {
+                    return Some(found.clone());
+                }
+            }
+        }
+        None
+    }
+
+    pub fn apply_status_change(&mut self, entry_id: i64, new_status: &str) {
+        let mut keys_to_remove = Vec::new();
+        for (key, cached) in &mut self.queries {
+            match key.status {
+                StatusFilter::Unread => {
+                    if new_status != "unread" {
+                        cached.entries.retain(|e| e.id != entry_id);
+                    } else if !cached.entries.iter().any(|e| e.id == entry_id) {
+                        keys_to_remove.push(key.clone());
+                    }
+                }
+                StatusFilter::Read => {
+                    if new_status != "read" {
+                        cached.entries.retain(|e| e.id != entry_id);
+                    } else if !cached.entries.iter().any(|e| e.id == entry_id) {
+                        keys_to_remove.push(key.clone());
+                    }
+                }
+                StatusFilter::All | StatusFilter::Starred => {
+                    if let Some(entry) = cached.entries.iter_mut().find(|e| e.id == entry_id) {
+                        entry.status = new_status.to_string();
+                    }
+                }
+            }
+        }
+        for key in keys_to_remove {
+            self.queries.remove(&key);
+        }
+    }
+
+    pub fn apply_star_toggle(&mut self, entry_id: i64, starred: bool) {
+        let mut keys_to_remove = Vec::new();
+        for (key, cached) in &mut self.queries {
+            if key.status == StatusFilter::Starred {
+                if !starred {
+                    cached.entries.retain(|e| e.id != entry_id);
+                } else if !cached.entries.iter().any(|e| e.id == entry_id) {
+                    keys_to_remove.push(key.clone());
+                }
+            } else if let Some(entry) = cached.entries.iter_mut().find(|e| e.id == entry_id) {
+                entry.starred = starred;
+            }
+        }
+        for key in keys_to_remove {
+            self.queries.remove(&key);
+        }
+    }
+
+    pub fn get_default_unread_snapshot(&self, base_url: &str) -> Option<CachedEntryList> {
+        let key = QueryCacheKey::default_unread(base_url);
+        self.queries.get(&key).cloned()
+    }
+
+    pub fn get_or_insert_markdown<F: FnOnce() -> String>(
+        &mut self,
+        entry_id: i64,
+        content_len: usize,
+        compute: F,
+    ) -> String {
+        if let Some((cached_len, md)) = self.markdown.get(&entry_id) {
+            if *cached_len == content_len {
+                return md.clone();
+            }
+        }
+        if self.markdown.len() >= MAX_MARKDOWN_CACHE_ENTRIES
+            && !self.markdown.contains_key(&entry_id)
+        {
+            self.markdown.clear();
+        }
+        let md = compute();
+        self.markdown.insert(entry_id, (content_len, md.clone()));
+        md
+    }
+
+    pub fn get_config(&self) -> Option<PluginConfig> {
+        self.config.clone()
+    }
+
+    pub fn set_config(&mut self, config: PluginConfig) {
+        self.config = Some(config);
+    }
+
+    pub fn is_host_authorized(&self, host: &str) -> bool {
+        self.authorized_host
+            .as_deref()
+            .is_some_and(|h| h.eq_ignore_ascii_case(host))
+    }
+
+    pub fn set_authorized_host(&mut self, host: Option<String>) {
+        self.authorized_host = host;
+    }
+
+    pub fn invalidate_config(&mut self) {
+        self.config = None;
+        self.authorized_host = None;
+    }
+}
+
+pub fn load_config_cached(
+    ctx: &Context,
+    api: &WoxApi,
+    cache: &SharedCache,
+) -> Result<PluginConfig, String> {
+    let cached = cache.lock().unwrap().get_config();
+    if let Some(cfg) = cached {
+        return Ok(cfg);
+    }
+    let cfg = PluginConfig::load(ctx, api)?;
+    cache.lock().unwrap().set_config(cfg.clone());
+    Ok(cfg)
+}
+
+pub fn has_network_permission_cached(
+    ctx: &Context,
+    api: &WoxApi,
+    cache: &SharedCache,
+    host: &str,
+) -> bool {
+    let is_cached = cache.lock().unwrap().is_host_authorized(host);
+    if is_cached {
+        return true;
+    }
+    let allowed = client::has_network_permission(ctx, api, host);
+    if allowed {
+        cache
+            .lock()
+            .unwrap()
+            .set_authorized_host(Some(host.to_string()));
+    }
+    allowed
+}
+
+pub fn load_unread_from_disk(
+    ctx: &Context,
+    api: &WoxApi,
+    base_url: &str,
+    required_limit: u32,
+    now_secs: u64,
+    ttl_secs: u64,
+) -> Option<CachedEntryList> {
+    let res = api.read_cache(ctx, ReadCacheOption::new(DISK_UNREAD_CACHE_KEY));
+    if !res.success || !res.found || res.data.is_empty() {
+        return None;
+    }
+    let decoded: DiskUnreadCache = serde_json::from_str(&res.data).ok()?;
+    if decoded.base_url != base_url {
+        return None;
+    }
+    if decoded.list.fetched_limit < required_limit {
+        return None;
+    }
+    if now_secs.saturating_sub(decoded.list.fetched_at_secs) > ttl_secs {
+        return None;
+    }
+    Some(decoded.list)
+}
+
+pub fn save_unread_to_disk(ctx: &Context, api: &WoxApi, base_url: &str, list: &CachedEntryList) {
+    let payload = DiskUnreadCache {
+        base_url: base_url.to_string(),
+        list: list.clone(),
+    };
+    if let Ok(json) = serde_json::to_string(&payload) {
+        let _ = api.write_cache(ctx, WriteCacheOption::new(DISK_UNREAD_CACHE_KEY, json));
+    }
+}
+
+pub fn sync_unread_disk_cache(ctx: &Context, api: &WoxApi, cache: &SharedCache, base_url: &str) {
+    let snapshot = cache
+        .lock()
+        .unwrap()
+        .get_default_unread_snapshot(base_url);
+    match snapshot {
+        Some(list) => save_unread_to_disk(ctx, api, base_url, &list),
+        None => {
+            let _ = api.delete_cache(ctx, DeleteCacheOption::new(DISK_UNREAD_CACHE_KEY));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(id: i64, status: &str, starred: bool) -> Entry {
+        Entry {
+            id,
+            status: status.to_string(),
+            title: format!("Title {id}"),
+            starred,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn query_cache_respects_ttl_and_limit_slicing() {
+        let mut cache = PluginCache::default();
+        let key = QueryCacheKey::default_unread("https://rss.example.com");
+        let entries = vec![
+            entry(1, "unread", false),
+            entry(2, "unread", false),
+            entry(3, "unread", false),
+        ];
+        cache.put_query(key.clone(), 10, 100, entries);
+
+        let hit = cache.get_fresh_query(&key, 2, 130, 60).unwrap();
+        assert_eq!(hit.len(), 2);
+        assert_eq!(hit[0].id, 1);
+        assert_eq!(hit[1].id, 2);
+
+        assert!(cache.get_fresh_query(&key, 11, 130, 60).is_none());
+        assert!(cache.get_fresh_query(&key, 2, 161, 60).is_none());
+    }
+
+    #[test]
+    fn apply_status_change_updates_lists_appropriately() {
+        let mut cache = PluginCache::default();
+        let unread_key = QueryCacheKey::default_unread("https://rss.example.com");
+        let all_key = QueryCacheKey {
+            base_url: "https://rss.example.com".to_string(),
+            status: StatusFilter::All,
+            sort: SortMode::PublishedDesc,
+            search: String::new(),
+        };
+        let read_key = QueryCacheKey {
+            base_url: "https://rss.example.com".to_string(),
+            status: StatusFilter::Read,
+            sort: SortMode::PublishedDesc,
+            search: String::new(),
+        };
+
+        cache.put_query(
+            unread_key.clone(),
+            10,
+            100,
+            vec![entry(1, "unread", false), entry(2, "unread", false)],
+        );
+        cache.put_query(all_key.clone(), 10, 100, vec![entry(1, "unread", false)]);
+        cache.put_query(read_key.clone(), 10, 100, vec![entry(9, "read", false)]);
+
+        cache.apply_status_change(1, "read");
+
+        let unread = cache.get_fresh_query(&unread_key, 10, 100, 60).unwrap();
+        assert_eq!(unread.len(), 1);
+        assert_eq!(unread[0].id, 2);
+
+        let all = cache.get_fresh_query(&all_key, 10, 100, 60).unwrap();
+        assert_eq!(all[0].status, "read");
+
+        assert!(cache.get_fresh_query(&read_key, 10, 100, 60).is_none());
+    }
+
+    #[test]
+    fn apply_star_toggle_updates_lists_appropriately() {
+        let mut cache = PluginCache::default();
+        let unread_key = QueryCacheKey::default_unread("https://rss.example.com");
+        let starred_key = QueryCacheKey {
+            base_url: "https://rss.example.com".to_string(),
+            status: StatusFilter::Starred,
+            sort: SortMode::PublishedDesc,
+            search: String::new(),
+        };
+
+        cache.put_query(unread_key.clone(), 10, 100, vec![entry(1, "unread", true)]);
+        cache.put_query(starred_key.clone(), 10, 100, vec![entry(1, "unread", true)]);
+
+        cache.apply_star_toggle(1, false);
+
+        let starred = cache.get_fresh_query(&starred_key, 10, 100, 60).unwrap();
+        assert!(starred.is_empty());
+
+        let unread = cache.get_fresh_query(&unread_key, 10, 100, 60).unwrap();
+        assert!(!unread[0].starred);
+    }
+
+    #[test]
+    fn markdown_cache_hits_on_same_len_and_recomputes_on_change() {
+        let mut cache = PluginCache::default();
+        let mut calls = 0;
+
+        let first = cache.get_or_insert_markdown(42, 10, || {
+            calls += 1;
+            "first".to_string()
+        });
+        assert_eq!(first, "first");
+        assert_eq!(calls, 1);
+
+        let second = cache.get_or_insert_markdown(42, 10, || {
+            calls += 1;
+            "second".to_string()
+        });
+        assert_eq!(second, "first");
+        assert_eq!(calls, 1);
+
+        let third = cache.get_or_insert_markdown(42, 12, || {
+            calls += 1;
+            "third".to_string()
+        });
+        assert_eq!(third, "third");
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn config_and_permission_cache_lifecycle() {
+        let mut cache = PluginCache::default();
+        assert!(cache.get_config().is_none());
+        assert!(!cache.is_host_authorized("rss.example.com"));
+
+        let cfg = PluginConfig {
+            base_url: "https://rss.example.com".to_string(),
+            host: "rss.example.com".to_string(),
+            api_key: "secret".to_string(),
+            result_limit: 30,
+            auto_mark_read_on_open: false,
+            default_show_preview: true,
+        };
+        cache.set_config(cfg);
+        cache.set_authorized_host(Some("RSS.Example.COM".to_string()));
+
+        assert_eq!(cache.get_config().unwrap().host, "rss.example.com");
+        assert!(cache.is_host_authorized("rss.example.com"));
+        assert!(!cache.is_host_authorized("other.example.com"));
+
+        cache.invalidate_config();
+        assert!(cache.get_config().is_none());
+        assert!(!cache.is_host_authorized("rss.example.com"));
+    }
+}
