@@ -1,4 +1,4 @@
-use crate::cache::{self, SharedCache};
+use crate::cache::{self, CachedFeedIcon, SharedCache};
 use crate::client::{self, PluginConfig};
 use crate::icons;
 use crate::models::{Entry, SortMode, StatusFilter};
@@ -6,7 +6,8 @@ use std::collections::HashMap;
 use wox_plugin::{
     Context, CopyParams, OpenUrlOption, QueryRefinement, QueryRefinementOption, QueryResult,
     QueryResultAction, QueryResultPayload, QueryResultRestore, QueryResultTail, RefreshQueryParam,
-    ResultPayloadType, ShowToastMsgOption, UpdatableResult, WoxApi, WoxImage, WoxPreview,
+    ResultPayloadType, ShowToastMsgOption, UpdatableResult, WoxApi, WoxImage, WoxImageType,
+    WoxPreview,
 };
 
 const MAX_HTML_INPUT_BYTES: usize = 64 * 1024;
@@ -18,6 +19,7 @@ pub struct QueryLabels {
     pub tail_read: String,
     pub action_open_original: String,
     pub action_preview_article: String,
+    pub action_hide_preview: String,
     pub action_open_miniflux: String,
     pub action_mark_read: String,
     pub action_mark_unread: String,
@@ -33,6 +35,7 @@ impl QueryLabels {
             tail_read: tr(ctx, api, "tail_read", "Read"),
             action_open_original: tr(ctx, api, "action_open_original", "Open Original"),
             action_preview_article: tr(ctx, api, "action_preview_article", "Preview Article"),
+            action_hide_preview: tr(ctx, api, "action_hide_preview", "Hide Preview"),
             action_open_miniflux: tr(ctx, api, "action_open_miniflux", "Open in Miniflux"),
             action_mark_read: tr(ctx, api, "action_mark_read", "Mark as Read"),
             action_mark_unread: tr(ctx, api, "action_mark_unread", "Mark as Unread"),
@@ -74,6 +77,108 @@ pub fn tr(ctx: &Context, api: &WoxApi, key: &str, fallback: &str) -> String {
         fallback.to_string()
     } else {
         val
+    }
+}
+
+fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    fn val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+
+    let cleaned: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if cleaned.is_empty() || cleaned.len() % 4 != 0 {
+        return None;
+    }
+
+    let mut out = Vec::with_capacity(cleaned.len() / 4 * 3);
+    for (i, chunk) in cleaned.chunks_exact(4).enumerate() {
+        let is_last = i + 1 == cleaned.len() / 4;
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        let c = if chunk[2] == b'=' {
+            if !is_last || chunk[3] != b'=' {
+                return None;
+            }
+            None
+        } else {
+            Some(val(chunk[2])?)
+        };
+        let d = if chunk[3] == b'=' {
+            if !is_last {
+                return None;
+            }
+            None
+        } else {
+            Some(val(chunk[3])?)
+        };
+
+        out.push((a << 2) | (b >> 4));
+        if let Some(c_val) = c {
+            out.push((b << 4) | (c_val >> 2));
+            if let Some(d_val) = d {
+                out.push((c_val << 6) | d_val);
+            }
+        }
+    }
+
+    Some(out)
+}
+
+pub fn feed_icon_to_wox_image(icon: Option<&CachedFeedIcon>) -> WoxImage {
+    let fallback = || WoxImage::relative_path("images/app.svg");
+    let Some(icon) = icon else {
+        return fallback();
+    };
+    let trimmed = icon.data.trim();
+    if trimmed.is_empty() {
+        return fallback();
+    }
+
+    let mime_lower = icon.mime_type.trim().to_ascii_lowercase();
+    let data_lower = trimmed.to_ascii_lowercase();
+    let is_svg = mime_lower.contains("svg")
+        || data_lower.starts_with("image/svg+xml")
+        || data_lower.starts_with("data:image/svg+xml");
+
+    if is_svg {
+        let payload = if let Some(idx) = data_lower.find(";base64,") {
+            &trimmed[idx + ";base64,".len()..]
+        } else {
+            trimmed
+        };
+        if let Some(bytes) = decode_base64(payload) {
+            if let Ok(svg) = String::from_utf8(bytes) {
+                if svg.to_ascii_lowercase().contains("<svg") {
+                    return WoxImage::svg(svg);
+                }
+            }
+        }
+        return fallback();
+    }
+
+    let data_uri = if data_lower.starts_with("data:") {
+        trimmed.to_string()
+    } else if data_lower.contains(";base64,") {
+        format!("data:{trimmed}")
+    } else if !icon.mime_type.trim().is_empty() {
+        format!("data:{};base64,{trimmed}", icon.mime_type.trim())
+    } else {
+        return fallback();
+    };
+
+    WoxImage {
+        image_type: WoxImageType::Base64,
+        image_data: data_uri,
     }
 }
 
@@ -257,57 +362,28 @@ fn build_entry_actions(
         .with_default(true);
     actions.push(open_action);
 
-    // Optional: Preview Article on demand when in title-only mode
-    if !show_preview {
-        let preview_cfg = config.clone();
-        let preview_meta = meta.clone();
-        let preview_labels = labels.clone();
-        let preview_result_id = result_id.to_string();
-        let preview_platform = platform.to_string();
-        let preview_cache = cache.clone();
-        let preview_action = api
-            .action(ctx, labels.action_preview_article.clone(), move |ctx, api, _| {
-                let cached = preview_cache
-                    .lock()
-                    .unwrap()
-                    .find_entry(&preview_cfg.base_url, preview_meta.id);
-                let entry = match cached {
-                    Some(found) => Some(found),
-                    None => match client::get_entry(ctx, api, &preview_cfg, preview_meta.id) {
-                        Ok(found) => found,
-                        Err(err) => {
-                            api.show_toast_msg(ctx, ShowToastMsgOption::new(err));
-                            return;
-                        }
-                    },
-                };
-                if let Some(entry) = entry {
-                    let preview = WoxPreview::markdown(build_entry_markdown_cached(
-                        &entry,
-                        &preview_cache,
-                    ));
-                    let update = UpdatableResult::new(&preview_result_id)
-                        .with_preview(preview)
-                        .with_actions(build_entry_actions(
-                            ctx,
-                            api,
-                            &preview_cfg,
-                            &preview_meta,
-                            &preview_labels,
-                            &preview_result_id,
-                            filter,
-                            true,
-                            &preview_platform,
-                            &preview_cache,
-                        ));
-                    api.update_result(ctx, update);
-                }
-            })
-            .with_icon(WoxImage::svg(icons::ACTION_PREVIEW_SVG))
-            .with_prevent_hide(true)
-            .with_hotkey(primary_hotkey(platform, "l"));
-        actions.push(preview_action);
-    }
+    // 2. Toggle list-level Preview (Split Preview <-> Title Only)
+    let preview_label = if show_preview {
+        labels.action_hide_preview.clone()
+    } else {
+        labels.action_preview_article.clone()
+    };
+    let preview_cache = cache.clone();
+    let toggle_preview_action = api
+        .action(ctx, preview_label, move |ctx, api, _| {
+            preview_cache
+                .lock()
+                .unwrap()
+                .set_preview_override(Some(!show_preview));
+            api.refresh_query(
+                ctx,
+                RefreshQueryParam::default().preserve_selected_index(true),
+            );
+        })
+        .with_icon(WoxImage::svg(icons::ACTION_PREVIEW_SVG))
+        .with_prevent_hide(true)
+        .with_hotkey(primary_hotkey(platform, "l"));
+    actions.push(toggle_preview_action);
 
     // 2. Open in Miniflux
     let miniflux_url = config.miniflux_entry_url(meta.feed_id, meta.id);
@@ -349,34 +425,50 @@ fn build_entry_actions(
                         .unwrap()
                         .apply_status_change(status_meta.id, next_status);
                     cache::sync_unread_disk_cache(ctx, api, &status_cache, &status_cfg.base_url);
-                    let mut updated = status_meta.clone();
-                    updated.status = next_status.to_string();
-                    let update = UpdatableResult::new(&status_result_id)
-                        .with_tails(build_entry_tails(
-                            &status_labels,
-                            updated.starred,
-                            updated.is_unread(),
-                            filter,
-                        ))
-                        .with_actions(build_entry_actions(
+                    if filter == StatusFilter::Unread && next_status == "read" {
+                        api.refresh_query(
                             ctx,
-                            api,
-                            &status_cfg,
-                            &updated,
-                            &status_labels,
-                            &status_result_id,
-                            filter,
-                            show_preview,
-                            &status_platform,
-                            &status_cache,
-                        ));
-                    api.update_result(ctx, update);
-                    let msg = if next_status == "read" {
-                        tr(ctx, api, "msg_marked_read", "Marked as read")
+                            RefreshQueryParam::default().preserve_selected_index(true),
+                        );
+                        api.show_toast_msg(
+                            ctx,
+                            ShowToastMsgOption::new(tr(
+                                ctx,
+                                api,
+                                "msg_marked_read",
+                                "Marked as read",
+                            )),
+                        );
                     } else {
-                        tr(ctx, api, "msg_marked_unread", "Marked as unread")
-                    };
-                    api.show_toast_msg(ctx, ShowToastMsgOption::new(msg));
+                        let mut updated = status_meta.clone();
+                        updated.status = next_status.to_string();
+                        let update = UpdatableResult::new(&status_result_id)
+                            .with_tails(build_entry_tails(
+                                &status_labels,
+                                updated.starred,
+                                updated.is_unread(),
+                                filter,
+                            ))
+                            .with_actions(build_entry_actions(
+                                ctx,
+                                api,
+                                &status_cfg,
+                                &updated,
+                                &status_labels,
+                                &status_result_id,
+                                filter,
+                                show_preview,
+                                &status_platform,
+                                &status_cache,
+                            ));
+                        api.update_result(ctx, update);
+                        let msg = if next_status == "read" {
+                            tr(ctx, api, "msg_marked_read", "Marked as read")
+                        } else {
+                            tr(ctx, api, "msg_marked_unread", "Marked as unread")
+                        };
+                        api.show_toast_msg(ctx, ShowToastMsgOption::new(msg));
+                    }
                 }
                 Err(err) => {
                     api.show_toast_msg(ctx, ShowToastMsgOption::new(err));
@@ -384,7 +476,8 @@ fn build_entry_actions(
             }
         })
         .with_icon(WoxImage::svg(status_icon))
-        .with_prevent_hide(true);
+        .with_prevent_hide(true)
+        .with_hotkey(primary_hotkey(platform, "m"));
     actions.push(toggle_status_action);
 
     // 4. Star / Unstar (in-place update)
@@ -448,7 +541,8 @@ fn build_entry_actions(
             }
         })
         .with_icon(WoxImage::svg(star_icon))
-        .with_prevent_hide(true);
+        .with_prevent_hide(true)
+        .with_hotkey(primary_hotkey(platform, "s"));
     actions.push(toggle_star_action);
 
     // 5. Copy Link
@@ -520,6 +614,7 @@ pub fn build_entry_result(
     show_preview: bool,
     platform: &str,
     cache: &SharedCache,
+    feed_icon: Option<&CachedFeedIcon>,
 ) -> QueryResult {
     let result_id = format!("mf-entry-{}", entry.id);
     let identity_key = format!("entry:{}", entry.id);
@@ -529,7 +624,7 @@ pub fn build_entry_result(
     let mut result = QueryResult::new(&entry.title)
         .with_id(&result_id)
         .with_subtitle(build_entry_subtitle(entry))
-        .with_icon(WoxImage::relative_path("images/app.svg"))
+        .with_icon(feed_icon_to_wox_image(feed_icon))
         .with_tails(build_entry_tails(
             labels,
             meta.starred,
@@ -757,8 +852,78 @@ mod tests {
     fn refinement_hotkey_matches_platform() {
         assert_eq!(primary_hotkey("darwin", "l"), "cmd+l");
         assert_eq!(primary_hotkey("windows", "l"), "ctrl+l");
+        assert_eq!(primary_hotkey("darwin", "m"), "cmd+m");
+        assert_eq!(primary_hotkey("windows", "m"), "ctrl+m");
+        assert_eq!(primary_hotkey("darwin", "s"), "cmd+s");
+        assert_eq!(primary_hotkey("windows", "s"), "ctrl+s");
         assert_eq!(refinement_hotkey("darwin", "t"), "cmd+shift+t");
         assert_eq!(refinement_hotkey("windows", "t"), "ctrl+shift+t");
         assert_eq!(refinement_hotkey("linux", "o"), "ctrl+shift+o");
+    }
+
+    #[test]
+    fn decode_base64_handles_padding_whitespace_and_invalid_input() {
+        assert_eq!(decode_base64("aGVsbG8=").as_deref(), Some(&b"hello"[..]));
+        assert_eq!(decode_base64("aGVs\nbG8=").as_deref(), Some(&b"hello"[..]));
+        assert_eq!(decode_base64("Zg==").as_deref(), Some(&b"f"[..]));
+        assert_eq!(decode_base64("Zm9v").as_deref(), Some(&b"foo"[..]));
+        assert!(decode_base64("").is_none());
+        assert!(decode_base64("abc").is_none());
+        assert!(decode_base64("@@@=").is_none());
+    }
+
+    #[test]
+    fn feed_icon_to_wox_image_converts_and_falls_back() {
+        let none_img = feed_icon_to_wox_image(None);
+        assert_eq!(none_img.image_type, WoxImageType::RelativePath);
+        assert_eq!(none_img.image_data, "images/app.svg");
+
+        let png = CachedFeedIcon {
+            mime_type: "image/png".to_string(),
+            data: "image/png;base64,iVBORw0=".to_string(),
+            cached_at_secs: 1,
+        };
+        let png_img = feed_icon_to_wox_image(Some(&png));
+        assert_eq!(png_img.image_type, WoxImageType::Base64);
+        assert_eq!(png_img.image_data, "data:image/png;base64,iVBORw0=");
+
+        let prefixed = CachedFeedIcon {
+            mime_type: "image/x-icon".to_string(),
+            data: "data:image/x-icon;base64,AAABAAE=".to_string(),
+            cached_at_secs: 1,
+        };
+        let prefixed_img = feed_icon_to_wox_image(Some(&prefixed));
+        assert_eq!(prefixed_img.image_type, WoxImageType::Base64);
+        assert_eq!(prefixed_img.image_data, "data:image/x-icon;base64,AAABAAE=");
+
+        // base64("<svg></svg>") = "PHN2Zz48L3N2Zz4="
+        let svg = CachedFeedIcon {
+            mime_type: "image/svg+xml".to_string(),
+            data: "image/svg+xml;base64,PHN2Zz48L3N2Zz4=".to_string(),
+            cached_at_secs: 1,
+        };
+        let svg_img = feed_icon_to_wox_image(Some(&svg));
+        assert_eq!(svg_img.image_type, WoxImageType::Svg);
+        assert_eq!(svg_img.image_data, "<svg></svg>");
+
+        let bad_svg = CachedFeedIcon {
+            mime_type: "image/svg+xml".to_string(),
+            data: "image/svg+xml;base64,!!!".to_string(),
+            cached_at_secs: 1,
+        };
+        assert_eq!(
+            feed_icon_to_wox_image(Some(&bad_svg)).image_type,
+            WoxImageType::RelativePath
+        );
+
+        let empty = CachedFeedIcon {
+            mime_type: "image/png".to_string(),
+            data: "   ".to_string(),
+            cached_at_secs: 1,
+        };
+        assert_eq!(
+            feed_icon_to_wox_image(Some(&empty)).image_type,
+            WoxImageType::RelativePath
+        );
     }
 }

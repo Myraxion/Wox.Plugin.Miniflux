@@ -143,11 +143,18 @@ impl WoxPlugin for MinifluxPlugin {
         let total = entries.len();
         let mut results = Vec::with_capacity(total);
         if total > 0 {
+            let show_preview = self
+                .cache
+                .lock()
+                .unwrap()
+                .effective_show_preview(config.default_show_preview);
             let labels = render::QueryLabels::load(ctx, api);
+            let feed_icons = cache::resolve_feed_icons(ctx, api, &config, &self.cache, &entries);
             for (idx, entry) in entries.iter().enumerate() {
                 if ctx.is_canceled() {
                     return Ok(QueryResponse::default());
                 }
+                let feed_icon = entry.feed.icon_id().and_then(|id| feed_icons.get(&id));
                 let score = (total - idx) as i64 * 10;
                 results.push(
                     render::build_entry_result(
@@ -157,9 +164,10 @@ impl WoxPlugin for MinifluxPlugin {
                         entry,
                         &labels,
                         status,
-                        config.default_show_preview,
+                        show_preview,
                         &self.platform,
                         &self.cache,
+                        feed_icon,
                     )
                     .with_score(score),
                 );
@@ -213,6 +221,15 @@ impl WoxPlugin for MinifluxPlugin {
         };
 
         let labels = render::QueryLabels::load(ctx, api);
+        let show_preview = self
+            .cache
+            .lock()
+            .unwrap()
+            .effective_show_preview(config.default_show_preview);
+        let feed_icon = entry
+            .feed
+            .icon_id()
+            .and_then(|id| cache::get_cached_icon(ctx, api, &self.cache, &config.base_url, id));
         Ok(Some(render::build_entry_result(
             ctx,
             api,
@@ -220,9 +237,10 @@ impl WoxPlugin for MinifluxPlugin {
             &entry,
             &labels,
             StatusFilter::All,
-            config.default_show_preview,
+            show_preview,
             &self.platform,
             &self.cache,
+            feed_icon.as_ref(),
         )))
     }
 

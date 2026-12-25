@@ -1,9 +1,10 @@
-use crate::models::{EntriesResponse, Entry, EntryFilter, StatusFilter};
+use crate::models::{EntriesResponse, Entry, EntryFilter, FeedIcon, StatusFilter};
 use serde_json::json;
+use std::collections::HashMap;
 use url::Url;
 use wox_plugin::{
-    Context, HttpFetchErrorCode, HttpFetchOption, HttpFetchResult, ListNetworkPermissionsOption,
-    NetworkPermissionRequestOption, WoxApi,
+    Context, HttpFetchBatchOption, HttpFetchErrorCode, HttpFetchOption, HttpFetchResult,
+    ListNetworkPermissionsOption, NetworkPermissionRequestOption, WoxApi,
 };
 
 const DEFAULT_LIMIT: u32 = 30;
@@ -11,6 +12,9 @@ const MIN_LIMIT: u32 = 1;
 const MAX_LIMIT: u32 = 100;
 const QUERY_TIMEOUT_MS: i32 = 4000;
 const MUTATE_TIMEOUT_MS: i32 = 5000;
+const ICON_FETCH_TIMEOUT_MS: i32 = 1500;
+const ICON_BATCH_MAX_CONCURRENCY: i32 = 8;
+const ICON_BATCH_MAX_REQUESTS: usize = 128;
 
 #[derive(Debug, Clone)]
 pub struct PluginConfig {
@@ -287,6 +291,59 @@ pub fn toggle_bookmark(
     Ok(())
 }
 
+pub fn fetch_icons_batch(
+    ctx: &Context,
+    api: &WoxApi,
+    config: &PluginConfig,
+    icon_ids: &[i64],
+) -> HashMap<i64, FeedIcon> {
+    let mut unique_ids = Vec::new();
+    for &id in icon_ids {
+        if id > 0 && !unique_ids.contains(&id) {
+            unique_ids.push(id);
+            if unique_ids.len() >= ICON_BATCH_MAX_REQUESTS {
+                break;
+            }
+        }
+    }
+
+    if unique_ids.is_empty() {
+        return HashMap::new();
+    }
+
+    let requests = unique_ids
+        .iter()
+        .map(|id| {
+            HttpFetchOption::new(format!("{}/v1/icons/{id}", config.base_url))
+                .method("GET")
+                .header("X-Auth-Token", &config.api_key)
+                .header("Accept", "application/json")
+                .timeout_ms(ICON_FETCH_TIMEOUT_MS)
+        })
+        .collect();
+
+    let batch = api.http_fetch_batch(
+        ctx,
+        HttpFetchBatchOption::new(requests).max_concurrency(ICON_BATCH_MAX_CONCURRENCY),
+    );
+    if !batch.success {
+        return HashMap::new();
+    }
+
+    let mut fetched = HashMap::new();
+    for (id, res) in unique_ids.into_iter().zip(batch.results.into_iter()) {
+        if res.success && (200..300).contains(&res.status_code) {
+            if let Ok(icon) = serde_json::from_str::<FeedIcon>(&res.body) {
+                if !icon.data.trim().is_empty() {
+                    fetched.insert(id, icon);
+                }
+            }
+        }
+    }
+
+    fetched
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -384,7 +441,8 @@ mod tests {
                     "id": 7,
                     "title": "Example Blog",
                     "site_url": "https://blog.example.com",
-                    "category": { "id": 1, "title": "Tech" }
+                    "category": { "id": 1, "title": "Tech" },
+                    "icon": { "feed_id": 7, "icon_id": 19 }
                 }
             }]
         }"#;
@@ -397,5 +455,16 @@ mod tests {
         assert!(entry.starred);
         assert_eq!(entry.feed.id, 7);
         assert_eq!(entry.feed.category.as_ref().unwrap().title, "Tech");
+        assert_eq!(entry.feed.icon_id(), Some(19));
+
+        let without_icon = r#"{
+            "total": 1,
+            "entries": [{
+                "id": 43,
+                "feed": { "id": 8, "title": "No Icon Feed" }
+            }]
+        }"#;
+        let parsed_no_icon: EntriesResponse = serde_json::from_str(without_icon).unwrap();
+        assert_eq!(parsed_no_icon.entries[0].feed.icon_id(), None);
     }
 }

@@ -24,6 +24,9 @@
       "Params": {
         "IntervalMs": 250
       }
+    },
+    {
+      "Name": "ignoreAutoScore"
     }
   ],
   "SettingDefinitions": [
@@ -180,6 +183,7 @@
       "view_split": "Split Preview",
       "view_list": "Title Only",
       "action_preview_article": "Preview Article",
+      "action_hide_preview": "Hide Preview",
       "req_server_url": "Enter your Miniflux server URL",
       "req_api_key": "Enter your Miniflux API key",
       "ref_status": "Status",
@@ -237,6 +241,7 @@
       "view_split": "分栏预览",
       "view_list": "仅标题",
       "action_preview_article": "预览正文",
+      "action_hide_preview": "隐藏预览",
       "req_server_url": "请填写 Miniflux 服务器地址",
       "req_api_key": "请填写 Miniflux API 密钥",
       "ref_status": "状态",

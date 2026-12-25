@@ -10,6 +10,9 @@ pub const QUERY_CACHE_TTL_SECS: u64 = 60;
 const MAX_QUERY_CACHE_KEYS: usize = 32;
 const MAX_MARKDOWN_CACHE_ENTRIES: usize = 256;
 const DISK_UNREAD_CACHE_KEY: &str = "unread_entries_v1";
+const DISK_ICON_CACHE_KEY: &str = "feed_icons_v1";
+const ICON_CACHE_TTL_SECS: u64 = 7 * 24 * 60 * 60;
+const MAX_ICON_CACHE_ENTRIES: usize = 256;
 
 pub type SharedCache = Arc<Mutex<PluginCache>>;
 
@@ -51,12 +54,29 @@ struct DiskUnreadCache {
     list: CachedEntryList,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CachedFeedIcon {
+    pub mime_type: String,
+    pub data: String,
+    pub cached_at_secs: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DiskIconCache {
+    base_url: String,
+    icons: HashMap<i64, CachedFeedIcon>,
+}
+
 #[derive(Default)]
 pub struct PluginCache {
     queries: HashMap<QueryCacheKey, CachedEntryList>,
     markdown: HashMap<i64, (usize, String)>,
+    icons: HashMap<i64, CachedFeedIcon>,
+    icons_base_url: Option<String>,
+    icons_disk_loaded: bool,
     config: Option<PluginConfig>,
     authorized_host: Option<String>,
+    preview_override: Option<bool>,
 }
 
 pub fn now_secs() -> u64 {
@@ -220,6 +240,47 @@ impl PluginCache {
     pub fn invalidate_config(&mut self) {
         self.config = None;
         self.authorized_host = None;
+        self.preview_override = None;
+    }
+
+    pub fn effective_show_preview(&self, default_show_preview: bool) -> bool {
+        self.preview_override.unwrap_or(default_show_preview)
+    }
+
+    pub fn set_preview_override(&mut self, show_preview: Option<bool>) {
+        self.preview_override = show_preview;
+    }
+
+    pub fn ensure_icons_base_url(&mut self, base_url: &str) {
+        if self.icons_base_url.as_deref() != Some(base_url) {
+            self.icons.clear();
+            self.icons_base_url = Some(base_url.to_string());
+            self.icons_disk_loaded = false;
+        }
+    }
+
+    pub fn get_fresh_icon(&self, icon_id: i64, now_secs: u64) -> Option<CachedFeedIcon> {
+        let cached = self.icons.get(&icon_id)?;
+        if now_secs.saturating_sub(cached.cached_at_secs) > ICON_CACHE_TTL_SECS {
+            return None;
+        }
+        Some(cached.clone())
+    }
+
+    pub fn put_icons(&mut self, incoming: HashMap<i64, CachedFeedIcon>) {
+        self.icons.extend(incoming);
+        if self.icons.len() > MAX_ICON_CACHE_ENTRIES {
+            let mut entries: Vec<(i64, u64)> = self
+                .icons
+                .iter()
+                .map(|(&id, icon)| (id, icon.cached_at_secs))
+                .collect();
+            entries.sort_by_key(|&(_, ts)| ts);
+            let remove_count = self.icons.len() - MAX_ICON_CACHE_ENTRIES;
+            for (id, _) in entries.into_iter().take(remove_count) {
+                self.icons.remove(&id);
+            }
+        }
     }
 }
 
@@ -303,6 +364,129 @@ pub fn sync_unread_disk_cache(ctx: &Context, api: &WoxApi, cache: &SharedCache, 
             let _ = api.delete_cache(ctx, DeleteCacheOption::new(DISK_UNREAD_CACHE_KEY));
         }
     }
+}
+
+fn load_icons_from_disk_if_needed(
+    ctx: &Context,
+    api: &WoxApi,
+    cache: &SharedCache,
+    base_url: &str,
+    now_secs: u64,
+) {
+    let should_load = {
+        let mut guard = cache.lock().unwrap();
+        guard.ensure_icons_base_url(base_url);
+        if guard.icons_disk_loaded {
+            false
+        } else {
+            guard.icons_disk_loaded = true;
+            true
+        }
+    };
+    if !should_load {
+        return;
+    }
+
+    let res = api.read_cache(ctx, ReadCacheOption::new(DISK_ICON_CACHE_KEY));
+    if !res.success || !res.found || res.data.is_empty() {
+        return;
+    }
+    let Ok(decoded) = serde_json::from_str::<DiskIconCache>(&res.data) else {
+        return;
+    };
+    if decoded.base_url != base_url {
+        return;
+    }
+    let fresh: HashMap<i64, CachedFeedIcon> = decoded
+        .icons
+        .into_iter()
+        .filter(|(_, icon)| now_secs.saturating_sub(icon.cached_at_secs) <= ICON_CACHE_TTL_SECS)
+        .collect();
+    if !fresh.is_empty() {
+        cache.lock().unwrap().put_icons(fresh);
+    }
+}
+
+fn save_icons_to_disk(ctx: &Context, api: &WoxApi, cache: &SharedCache, base_url: &str) {
+    let icons = {
+        let guard = cache.lock().unwrap();
+        if guard.icons_base_url.as_deref() != Some(base_url) {
+            return;
+        }
+        guard.icons.clone()
+    };
+    let payload = DiskIconCache {
+        base_url: base_url.to_string(),
+        icons,
+    };
+    if let Ok(json) = serde_json::to_string(&payload) {
+        let _ = api.write_cache(ctx, WriteCacheOption::new(DISK_ICON_CACHE_KEY, json));
+    }
+}
+
+pub fn resolve_feed_icons(
+    ctx: &Context,
+    api: &WoxApi,
+    config: &PluginConfig,
+    cache: &SharedCache,
+    entries: &[Entry],
+) -> HashMap<i64, CachedFeedIcon> {
+    let now = now_secs();
+    load_icons_from_disk_if_needed(ctx, api, cache, &config.base_url, now);
+
+    let mut unique_ids = Vec::new();
+    for entry in entries {
+        if let Some(id) = entry.feed.icon_id() {
+            if !unique_ids.contains(&id) {
+                unique_ids.push(id);
+            }
+        }
+    }
+
+    let mut resolved = HashMap::new();
+    let mut missing = Vec::new();
+    {
+        let guard = cache.lock().unwrap();
+        for id in unique_ids {
+            if let Some(icon) = guard.get_fresh_icon(id, now) {
+                resolved.insert(id, icon);
+            } else {
+                missing.push(id);
+            }
+        }
+    }
+
+    if !missing.is_empty() && !ctx.is_canceled() {
+        let fetched = client::fetch_icons_batch(ctx, api, config, &missing);
+        if !fetched.is_empty() {
+            let mut to_store = HashMap::with_capacity(fetched.len());
+            for (id, icon) in fetched {
+                let cached = CachedFeedIcon {
+                    mime_type: icon.mime_type,
+                    data: icon.data,
+                    cached_at_secs: now,
+                };
+                resolved.insert(id, cached.clone());
+                to_store.insert(id, cached);
+            }
+            cache.lock().unwrap().put_icons(to_store);
+            save_icons_to_disk(ctx, api, cache, &config.base_url);
+        }
+    }
+
+    resolved
+}
+
+pub fn get_cached_icon(
+    ctx: &Context,
+    api: &WoxApi,
+    cache: &SharedCache,
+    base_url: &str,
+    icon_id: i64,
+) -> Option<CachedFeedIcon> {
+    let now = now_secs();
+    load_icons_from_disk_if_needed(ctx, api, cache, base_url, now);
+    cache.lock().unwrap().get_fresh_icon(icon_id, now)
 }
 
 #[cfg(test)]
@@ -448,8 +632,63 @@ mod tests {
         assert!(cache.is_host_authorized("rss.example.com"));
         assert!(!cache.is_host_authorized("other.example.com"));
 
+        cache.set_preview_override(Some(true));
+        assert!(cache.effective_show_preview(false));
+        cache.set_preview_override(Some(false));
+        assert!(!cache.effective_show_preview(true));
+
         cache.invalidate_config();
         assert!(cache.get_config().is_none());
         assert!(!cache.is_host_authorized("rss.example.com"));
+        assert!(!cache.effective_show_preview(false));
+        assert!(cache.effective_show_preview(true));
+    }
+
+    #[test]
+    fn icon_cache_respects_ttl_base_url_reset_and_eviction() {
+        let mut cache = PluginCache::default();
+        cache.ensure_icons_base_url("https://a.example.com");
+
+        let mut initial = HashMap::new();
+        initial.insert(
+            1,
+            CachedFeedIcon {
+                mime_type: "image/png".to_string(),
+                data: "image/png;base64,AAA=".to_string(),
+                cached_at_secs: 100,
+            },
+        );
+        cache.put_icons(initial);
+
+        assert!(cache.get_fresh_icon(1, 100 + ICON_CACHE_TTL_SECS).is_some());
+        assert!(cache
+            .get_fresh_icon(1, 100 + ICON_CACHE_TTL_SECS + 1)
+            .is_none());
+
+        // Switching base_url clears cached icons and resets disk-loaded flag.
+        cache.icons_disk_loaded = true;
+        cache.ensure_icons_base_url("https://b.example.com");
+        assert!(!cache.icons_disk_loaded);
+        assert!(cache.get_fresh_icon(1, 100).is_none());
+
+        // Eviction drops oldest entries when exceeding MAX_ICON_CACHE_ENTRIES.
+        let mut batch = HashMap::new();
+        for i in 0..=(MAX_ICON_CACHE_ENTRIES as i64) {
+            batch.insert(
+                i,
+                CachedFeedIcon {
+                    mime_type: "image/png".to_string(),
+                    data: "image/png;base64,AAA=".to_string(),
+                    cached_at_secs: 1000 + i as u64,
+                },
+            );
+        }
+        cache.put_icons(batch);
+        assert_eq!(cache.icons.len(), MAX_ICON_CACHE_ENTRIES);
+        assert!(cache.get_fresh_icon(0, 2000).is_none());
+        assert!(cache.get_fresh_icon(1, 2000).is_some());
+        assert!(cache
+            .get_fresh_icon(MAX_ICON_CACHE_ENTRIES as i64, 2000)
+            .is_some());
     }
 }

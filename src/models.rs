@@ -40,6 +40,24 @@ impl Entry {
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct FeedIconRef {
+    #[serde(default)]
+    pub feed_id: i64,
+    #[serde(default)]
+    pub icon_id: i64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct FeedIcon {
+    #[serde(default)]
+    pub id: i64,
+    #[serde(default)]
+    pub data: String,
+    #[serde(default)]
+    pub mime_type: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct Feed {
     #[serde(default)]
     pub id: i64,
@@ -49,6 +67,14 @@ pub struct Feed {
     pub site_url: String,
     #[serde(default)]
     pub category: Option<Category>,
+    #[serde(default)]
+    pub icon: Option<FeedIconRef>,
+}
+
+impl Feed {
+    pub fn icon_id(&self) -> Option<i64> {
+        self.icon.as_ref().map(|i| i.icon_id).filter(|&id| id > 0)
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
