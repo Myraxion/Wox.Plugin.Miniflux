@@ -1,0 +1,19 @@
+{
+  "skills": {
+    "wox-plugin-creator": {
+      "commit": "b3ceb027acdfb93f6c3fb4deb822b6086833c0c3",
+      "computedHash": "3d70edd58ba3fb23f7925e599ce3c7d4173703a918b90f9cc8b76e09d1570dbf",
+      "skillPath": ".agents/skills/wox-plugin-creator/SKILL.md",
+      "source": "Wox-launcher/Wox",
+      "sourceType": "github"
+    },
+    "wox-plugin-submit2store": {
+      "commit": "b3ceb027acdfb93f6c3fb4deb822b6086833c0c3",
+      "computedHash": "79c83020a2a51a4ab0d27d455d073d306ef968566a9f7cba6bdcd634cb22ad66",
+      "skillPath": ".agents/skills/wox-plugin-submit2store/SKILL.md",
+      "source": "Wox-launcher/Wox",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}
