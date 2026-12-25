@@ -122,6 +122,40 @@
       }
     ]
   },
+  "Widgets": [
+    {
+      "Id": "unread-entries",
+      "Name": "i18n:widget_unread_name",
+      "Template": "list",
+      "Title": "i18n:widget_unread_title",
+      "TitleIcon": "relative:images/app.svg",
+      "RefreshIntervalSeconds": 300,
+      "SettingDefinitions": [
+        {
+          "Type": "textbox",
+          "Value": {
+            "Key": "limit",
+            "Label": "i18n:widget_setting_limit_label",
+            "DefaultValue": "9",
+            "Tooltip": "i18n:widget_setting_limit_tooltip",
+            "MaxLines": 1,
+            "Validators": [
+              {
+                "Type": "is_number",
+                "Value": {
+                  "IsInteger": true,
+                  "IsFloat": false
+                }
+              }
+            ],
+            "Style": {
+              "Width": 120
+            }
+          }
+        }
+      ]
+    }
+  ],
   "I18n": {
     "en_US": {
       "plugin_description": "Browse, search, preview, and manage entries on your self-hosted Miniflux instance.",
@@ -170,7 +204,15 @@
       "permission_reason": "Connect to your self-hosted Miniflux server",
       "auth_host_title": "Authorize Miniflux Server",
       "auth_host_subtitle": "Press Enter to allow network access to {host}",
-      "action_authorize_host": "Authorize Host"
+      "action_authorize_host": "Authorize Host",
+      "widget_unread_name": "Miniflux Unread",
+      "widget_unread_title": "Miniflux",
+      "widget_setting_limit_label": "Article Count",
+      "widget_setting_limit_tooltip": "Maximum number of unread articles to display (1-30).",
+      "widget_empty_title": "All caught up",
+      "widget_empty_subtitle": "No unread articles in Miniflux.",
+      "widget_auth_required": "Run 'mf' in Wox to authorize your Miniflux server.",
+      "widget_action_browse_all": "Browse in Wox"
     },
     "zh_CN": {
       "plugin_description": "浏览、搜索、预览并管理自部署 Miniflux 中的文章。",
@@ -219,7 +261,15 @@
       "permission_reason": "连接至你的自部署 Miniflux 服务",
       "auth_host_title": "授权访问 Miniflux 服务器",
       "auth_host_subtitle": "按回车允许插件访问 {host}",
-      "action_authorize_host": "授权域名"
+      "action_authorize_host": "授权域名",
+      "widget_unread_name": "Miniflux 未读文章",
+      "widget_unread_title": "Miniflux",
+      "widget_setting_limit_label": "文章数量",
+      "widget_setting_limit_tooltip": "最多展示的未读文章数量（1-30）。",
+      "widget_empty_title": "已全部读完",
+      "widget_empty_subtitle": "Miniflux 中暂无未读文章。",
+      "widget_auth_required": "请先在 Wox 中输入 mf 授权访问 Miniflux 服务器。",
+      "widget_action_browse_all": "在 Wox 中浏览"
     }
   }
 }

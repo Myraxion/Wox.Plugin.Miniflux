@@ -2,17 +2,20 @@ mod client;
 mod icons;
 mod models;
 mod render;
+mod widget;
 
 use client::PluginConfig;
 use models::{EntryFilter, StatusFilter};
 use wox_plugin::{
-    export_wox_plugin, Context, InitParams, PluginResult, Query, QueryResponse, QueryResult,
-    RestoreQueryResultRequest, WoxApi, WoxImage, WoxPlugin,
+    export_wox_plugin, Context, GetWidgetSnapshotsOption, GetWidgetSnapshotsResult, InitParams,
+    PluginResult, Query, QueryResponse, QueryResult, RestoreQueryResultRequest,
+    RunWidgetActionOption, RunWidgetActionResult, WoxApi, WoxImage, WoxPlugin,
 };
 
 #[derive(Default)]
 pub struct MinifluxPlugin {
     platform: String,
+    widget_cache: Option<widget::WidgetCache>,
 }
 
 impl WoxPlugin for MinifluxPlugin {
@@ -140,6 +143,24 @@ impl WoxPlugin for MinifluxPlugin {
             config.default_show_preview,
             &self.platform,
         )))
+    }
+
+    fn get_widget_snapshots(
+        &mut self,
+        ctx: &Context,
+        api: &WoxApi,
+        option: GetWidgetSnapshotsOption,
+    ) -> PluginResult<GetWidgetSnapshotsResult> {
+        widget::get_widget_snapshots(&mut self.widget_cache, ctx, api, option)
+    }
+
+    fn run_widget_action(
+        &mut self,
+        ctx: &Context,
+        api: &WoxApi,
+        option: RunWidgetActionOption,
+    ) -> PluginResult<RunWidgetActionResult> {
+        widget::run_widget_action(&mut self.widget_cache, ctx, api, option)
     }
 }
 
