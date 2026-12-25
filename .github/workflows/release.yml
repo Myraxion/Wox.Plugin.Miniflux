@@ -1,0 +1,39 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip1
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build WASM plugin
+        run: cargo build --release --target wasm32-wasip1
+
+      - name: Package .wox archive
+        run: |
+          rm -rf dist wox-plugin-miniflux.wox
+          mkdir -p dist/images
+          cp plugin.json dist/plugin.json
+          cp target/wasm32-wasip1/release/wox_plugin_miniflux.wasm dist/plugin.wasm
+          cp images/app.svg dist/images/app.svg
+          (cd dist && zip -r ../wox-plugin-miniflux.wox .)
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: wox-plugin-miniflux.wox
+          generate_release_notes: true
