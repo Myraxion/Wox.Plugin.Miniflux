@@ -105,15 +105,6 @@ impl PluginCache {
         Some(cached.entries[..end].to_vec())
     }
 
-    pub fn get_unread_for_resize(&self, base_url: &str, required_limit: u32) -> Option<Vec<Entry>> {
-        let key = QueryCacheKey::default_unread(base_url);
-        let cached = self.queries.get(&key)?;
-        if cached.fetched_limit < required_limit {
-            return None;
-        }
-        Some(cached.entries.clone())
-    }
-
     pub fn put_query(
         &mut self,
         key: QueryCacheKey,
@@ -196,6 +187,25 @@ impl PluginCache {
     pub fn get_default_unread_snapshot(&self, base_url: &str) -> Option<CachedEntryList> {
         let key = QueryCacheKey::default_unread(base_url);
         self.queries.get(&key).cloned()
+    }
+
+    pub fn should_replace_default_unread(
+        &self,
+        base_url: &str,
+        new_limit: u32,
+        now_secs: u64,
+        ttl_secs: u64,
+    ) -> bool {
+        let key = QueryCacheKey::default_unread(base_url);
+        match self.queries.get(&key) {
+            Some(existing)
+                if existing.fetched_limit > new_limit
+                    && now_secs.saturating_sub(existing.fetched_at_secs) <= ttl_secs =>
+            {
+                false
+            }
+            _ => true,
+        }
     }
 
     pub fn get_or_insert_markdown<F: FnOnce() -> String>(
@@ -318,13 +328,10 @@ pub fn has_network_permission_cached(
     allowed
 }
 
-pub fn load_unread_from_disk(
+pub fn load_unread_from_disk_any(
     ctx: &Context,
     api: &WoxApi,
     base_url: &str,
-    required_limit: u32,
-    now_secs: u64,
-    ttl_secs: u64,
 ) -> Option<CachedEntryList> {
     let res = api.read_cache(ctx, ReadCacheOption::new(DISK_UNREAD_CACHE_KEY));
     if !res.success || !res.found || res.data.is_empty() {
@@ -334,13 +341,25 @@ pub fn load_unread_from_disk(
     if decoded.base_url != base_url {
         return None;
     }
-    if decoded.list.fetched_limit < required_limit {
-        return None;
-    }
-    if now_secs.saturating_sub(decoded.list.fetched_at_secs) > ttl_secs {
-        return None;
-    }
     Some(decoded.list)
+}
+
+pub fn load_unread_from_disk(
+    ctx: &Context,
+    api: &WoxApi,
+    base_url: &str,
+    required_limit: u32,
+    now_secs: u64,
+    ttl_secs: u64,
+) -> Option<CachedEntryList> {
+    let list = load_unread_from_disk_any(ctx, api, base_url)?;
+    if list.fetched_limit < required_limit {
+        return None;
+    }
+    if now_secs.saturating_sub(list.fetched_at_secs) > ttl_secs {
+        return None;
+    }
+    Some(list)
 }
 
 pub fn save_unread_to_disk(ctx: &Context, api: &WoxApi, base_url: &str, list: &CachedEntryList) {
@@ -521,6 +540,25 @@ mod tests {
 
         assert!(cache.get_fresh_query(&key, 11, 130, 60).is_none());
         assert!(cache.get_fresh_query(&key, 2, 161, 60).is_none());
+    }
+
+    #[test]
+    fn should_replace_default_unread_prevents_fresh_downgrade() {
+        let mut cache = PluginCache::default();
+        let base_url = "https://rss.example.com";
+        let key = QueryCacheKey::default_unread(base_url);
+
+        assert!(cache.should_replace_default_unread(base_url, 9, 100, 60));
+
+        cache.put_query(key, 30, 100, vec![entry(1, "unread", false)]);
+
+        // Fresh larger cache should not be replaced by a smaller limit.
+        assert!(!cache.should_replace_default_unread(base_url, 9, 130, 60));
+        // Equal or larger limit may replace.
+        assert!(cache.should_replace_default_unread(base_url, 30, 130, 60));
+        assert!(cache.should_replace_default_unread(base_url, 40, 130, 60));
+        // Stale larger cache may be replaced by a smaller limit.
+        assert!(cache.should_replace_default_unread(base_url, 9, 161, 60));
     }
 
     #[test]

@@ -182,6 +182,20 @@ pub fn feed_icon_to_wox_image(icon: Option<&CachedFeedIcon>) -> WoxImage {
     }
 }
 
+pub fn feed_icon_to_widget_icon(icon: Option<&CachedFeedIcon>) -> String {
+    let image = feed_icon_to_wox_image(icon);
+    match image.image_type {
+        WoxImageType::RelativePath => format!("relative:{}", image.image_data),
+        WoxImageType::Svg => format!("svg:{}", image.image_data),
+        WoxImageType::Base64 => format!("base64:{}", image.image_data),
+        WoxImageType::Url => format!("url:{}", image.image_data),
+        WoxImageType::AbsolutePath => format!("absolute:{}", image.image_data),
+        WoxImageType::Emoji => format!("emoji:{}", image.image_data),
+        WoxImageType::Theme => format!("theme:{}", image.image_data),
+        _ => "relative:images/app.svg".to_string(),
+    }
+}
+
 pub fn format_date(published_at: &str) -> String {
     let trimmed = published_at.trim();
     if trimmed.len() >= 10 && trimmed.is_char_boundary(10) {
@@ -203,6 +217,90 @@ pub fn format_short_date(published_at: &str) -> String {
         date[5..10].to_string()
     } else {
         date
+    }
+}
+
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let m = month + if month > 2 { -3 } else { 9 };
+    let doy = (153 * m + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn parse_rfc3339_secs(input: &str) -> Option<i64> {
+    let b = input.trim().as_bytes();
+    if b.len() < 19 || b[4] != b'-' || b[7] != b'-' || (b[10] != b'T' && b[10] != b' ') {
+        return None;
+    }
+    if b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    let parse_num = |start: usize, end: usize| -> Option<i64> {
+        std::str::from_utf8(&b[start..end]).ok()?.parse::<i64>().ok()
+    };
+    let year = parse_num(0, 4)?;
+    let month = parse_num(5, 7)?;
+    let day = parse_num(8, 10)?;
+    let hour = parse_num(11, 13)?;
+    let min = parse_num(14, 16)?;
+    let sec = parse_num(17, 19)?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 59 {
+        return None;
+    }
+    let mut rest = &b[19..];
+    if rest.first() == Some(&b'.') {
+        rest = &rest[1..];
+        let frac_len = rest.iter().take_while(|c| c.is_ascii_digit()).count();
+        rest = &rest[frac_len..];
+    }
+    let offset_secs: i64 = match rest.first() {
+        None | Some(b'Z') | Some(b'z') => 0,
+        Some(sign @ (b'+' | b'-')) => {
+            if rest.len() < 6 || rest[3] != b':' {
+                return None;
+            }
+            let oh = std::str::from_utf8(&rest[1..3]).ok()?.parse::<i64>().ok()?;
+            let om = std::str::from_utf8(&rest[4..6]).ok()?.parse::<i64>().ok()?;
+            let total = oh * 3600 + om * 60;
+            if *sign == b'+' {
+                total
+            } else {
+                -total
+            }
+        }
+        _ => return None,
+    };
+
+    let days = days_from_civil(year, month, day);
+    Some(days * 86_400 + hour * 3600 + min * 60 + sec - offset_secs)
+}
+
+#[cfg(test)]
+pub fn parse_rfc3339_secs_for_test(input: &str) -> Option<i64> {
+    parse_rfc3339_secs(input)
+}
+
+pub fn format_relative_time(published_at: &str, now_secs: u64) -> String {
+    let Some(ts) = parse_rfc3339_secs(published_at) else {
+        return format_short_date(published_at);
+    };
+    if ts < 0 {
+        return format_short_date(published_at);
+    }
+    let diff = now_secs.saturating_sub(ts as u64);
+    if diff < 60 {
+        "now".to_string()
+    } else if diff < 3_600 {
+        format!("{}m", diff / 60)
+    } else if diff < 86_400 {
+        format!("{}h", diff / 3_600)
+    } else if diff < 7 * 86_400 {
+        format!("{}d", diff / 86_400)
+    } else {
+        format_short_date(published_at)
     }
 }
 

@@ -143,6 +143,23 @@
       "RefreshIntervalSeconds": 300,
       "SettingDefinitions": [
         {
+          "Type": "select",
+          "Value": {
+            "Key": "status",
+            "Label": "i18n:widget_setting_status_label",
+            "DefaultValue": "unread",
+            "Tooltip": "i18n:widget_setting_status_tooltip",
+            "IsMulti": false,
+            "Options": [
+              { "Label": "i18n:ref_status_unread", "Value": "unread" },
+              { "Label": "i18n:ref_status_starred", "Value": "starred" },
+              { "Label": "i18n:ref_status_all", "Value": "all" }
+            ],
+            "Validators": [],
+            "Style": {}
+          }
+        },
+        {
           "Type": "textbox",
           "Value": {
             "Key": "limit",
@@ -219,6 +236,8 @@
       "action_authorize_host": "Authorize Host",
       "widget_unread_name": "Miniflux Unread",
       "widget_unread_title": "Miniflux",
+      "widget_setting_status_label": "Filter",
+      "widget_setting_status_tooltip": "Choose which entries to display in this widget instance.",
       "widget_setting_limit_label": "Article Count",
       "widget_setting_limit_tooltip": "Maximum number of unread articles to display (1-30).",
       "widget_empty_title": "All caught up",
@@ -277,6 +296,8 @@
       "action_authorize_host": "授权域名",
       "widget_unread_name": "Miniflux 未读文章",
       "widget_unread_title": "Miniflux",
+      "widget_setting_status_label": "筛选范围",
+      "widget_setting_status_tooltip": "选择此卡片实例展示的文章范围。",
       "widget_setting_limit_label": "文章数量",
       "widget_setting_limit_tooltip": "最多展示的未读文章数量（1-30）。",
       "widget_empty_title": "已全部读完",
